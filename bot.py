@@ -56,6 +56,10 @@ def fmt_size(n: Any) -> str:
     return "?"
 
 
+def kind_header(job: dict) -> str:
+    return "🎵 AUDIO" if job.get("kind") == "audio" else "🎬 VIDEO"
+
+
 def job_error(job: dict) -> str:
     """Stashd reports a failure as job['error'] = {code, title, message, retryable}."""
     err = job.get("error") or {}
@@ -65,6 +69,8 @@ def job_error(job: dict) -> str:
 def fmt_job(job: dict) -> str:
     title = job.get("title") or job.get("url", "")
     state = job.get("state", "?")
+    if state == "done":
+        return f"{kind_header(job)}\n{title}"
     if state == "downloading":
         speed = job.get("speed_bps")
         extra = f" · {fmt_size(speed)}/s" if speed else ""
@@ -72,7 +78,7 @@ def fmt_job(job: dict) -> str:
         extra += f" · ETA {fmt_duration(eta)}" if eta else ""
         return f"⬇️ {title}\n{job.get('percent') or 0:.0f}%{extra}"
     icons = {"queued": "🕒 Queued", "extracting": "🔎 Extracting", "processing": "⚙️ Processing",
-             "done": "✅ Done", "cancelled": "🚫 Cancelled", "expired": "⌛ Expired", "failed": "❌ Failed"}
+             "cancelled": "🚫 Cancelled", "expired": "⌛ Expired", "failed": "❌ Failed"}
     line = icons.get(state, state)
     if state == "failed":
         detail = job_error(job)
@@ -512,18 +518,20 @@ async def _keep_action(message: Any, action: str) -> None:
 
 async def deliver(app: Application, message: Any, job: dict) -> None:
     title = job.get("title") or job.get("filename") or ""
-    final = fmt_job(job)
-    await _safe_edit(message, f"📤 Uploading to Telegram…\n{title}", None)
-    action = asyncio.create_task(_keep_action(message, "upload_video" if job.get("kind") != "audio" else "upload_voice"))
+    header = kind_header(job)
+    label = header.split()[1]
+    final = f"⚠️ {label} downloaded but not sent\n{title}"
+    await _safe_edit(message, f"📤 Uploading {label} to Telegram…\n{title}", None)
+    action = asyncio.create_task(_keep_action(message, "upload_voice" if job.get("kind") == "audio" else "upload_video"))
     try:
-        if await _deliver(app, message, job):
-            final = f"✅ Sent\n{title}"
+        result = await _deliver(app, message, job)
+        final = {"sent": f"{header}\n{title}", "link": f"🔗 {label} ready, link below\n{title}"}.get(result, final)
     finally:
         action.cancel()
         await _safe_edit(message, final, None)
 
 
-async def _deliver(app: Application, message: Any, job: dict) -> bool:
+async def _deliver(app: Application, message: Any, job: dict) -> str:
     cfg: Config = app.bot_data["cfg"]
     st: Stashd = app.bot_data["stashd"]
     limit = cfg.upload_limit_mb * 1024 * 1024
@@ -533,18 +541,22 @@ async def _deliver(app: Application, message: Any, job: dict) -> bool:
     if size and size > limit:
         log.info("user %s | job %s too big for Telegram (%s), sent a link", who, jid, fmt_size(size))
         await _send_link(message, cfg, job, size)
-        return False
+        return "link"
     try:
+        t0 = time.monotonic()
         path = await st.fetch_file(job["id"])
+        fetch_s = time.monotonic() - t0
     except StashdError as e:
         log.warning("user %s | job %s could not fetch file: %s", who, jid, e)
         await message.reply_text(f"❌ Could not fetch the file: {e}")
-        return False
+        return "failed"
     try:
         if path.stat().st_size > limit:
             log.info("user %s | job %s too big for Telegram (%s), sent a link", who, jid, fmt_size(path.stat().st_size))
             await _send_link(message, cfg, job, path.stat().st_size)
-            return False
+            return "link"
+        file_size = path.stat().st_size
+        t1 = time.monotonic()
         with path.open("rb") as f:
             try:
                 if job.get("kind") == "audio":
@@ -554,8 +566,10 @@ async def _deliver(app: Application, message: Any, job: dict) -> bool:
             except BadRequest:
                 f.seek(0)
                 await message.reply_document(f, filename=name, **upload_timeouts(cfg))
-        log.info("user %s | job %s uploaded to Telegram: %s", who, jid, name)
-        return True
+        up_s = time.monotonic() - t1
+        log.info("user %s | job %s uploaded to Telegram: %s (%s) | fetched from Stashd in %.1fs, uploaded in %.1fs (%.1f Mbit/s)",
+                 who, jid, name, fmt_size(file_size), fetch_s, up_s, file_size * 8 / 1e6 / max(up_s, 0.001))
+        return "sent"
     except TimedOut:
         log.warning("user %s | job %s upload to Telegram timed out", who, jid)
         await message.reply_text("❌ Uploading to Telegram timed out (slow upload or file too big). "
@@ -565,7 +579,7 @@ async def _deliver(app: Application, message: Any, job: dict) -> bool:
         await message.reply_text(f"❌ Telegram refused the upload: {e}")
     finally:
         shutil.rmtree(path.parent, ignore_errors=True)
-    return False
+    return "failed"
 
 
 async def _send_link(message: Any, cfg: Config, job: dict, size: int) -> None:

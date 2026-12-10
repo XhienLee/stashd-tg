@@ -153,7 +153,7 @@ def test_watch_job_uploads_small_file_and_cleans_up(tmp_path, monkeypatch):
     msg = FakeMessage()
     run(bot.watch_job(app, msg, {"id": "j1", "state": "queued", "title": "T"}))
     assert msg.docs == [("t.mp4", b"x" * 100)]
-    assert any("Done" in e for e in msg.edits)
+    assert any(e.startswith("🎬 VIDEO") for e in msg.edits)
     assert not list(tmp_path.glob("stashd-tg-*")), "temp download must be removed"
 
 
@@ -660,15 +660,15 @@ def test_upload_shows_progress_status_then_sent():
     app = make_app(job_handler(["done"]))
     msg = FakeMessage()
     run(bot.watch_job(app, msg, {"id": "j1", "state": "queued", "title": "T"}))
-    assert any(e.startswith("📤 Uploading to Telegram") for e in msg.edits)
-    assert msg.edits[-1].startswith("✅ Sent")
+    assert any(e.startswith("📤 Uploading VIDEO to Telegram") for e in msg.edits)
+    assert msg.edits[-1] == "🎬 VIDEO\nT"
 
 
 def test_link_that_is_too_big_leaves_the_done_status():
     app = make_app(job_handler(["done"], size=5 * 1024 * 1024))
     msg = FakeMessage()
     run(bot.watch_job(app, msg, {"id": "j1", "state": "queued", "title": "T"}))
-    assert msg.edits[-1].startswith("✅ Done")
+    assert msg.edits[-1].startswith("🔗 VIDEO ready")
 
 
 def test_smart_dashes_from_phone_keyboards_still_work():
@@ -676,3 +676,21 @@ def test_smart_dashes_from_phone_keyboards_still_work():
     assert bot.parse_quick_args([u, "–quality", "720p"]) == (u, "720p")
     assert bot.parse_quick_args([u, "—quality", "480"]) == (u, "480p")
     assert bot.parse_quick_args([u, "–q", "highest"]) == (u, "highest")
+
+
+def test_finished_job_shows_the_kind_and_title_not_done():
+    assert bot.fmt_job({"state": "done", "kind": "video", "title": "T"}) == "🎬 VIDEO\nT"
+    assert bot.fmt_job({"state": "done", "kind": "audio", "title": "T"}) == "🎵 AUDIO\nT"
+    assert "Done" not in bot.fmt_job({"state": "done", "kind": "video", "title": "T"})
+
+
+def test_failed_upload_does_not_claim_a_video_was_sent():
+    from telegram.error import TimedOut
+
+    class Slow(FakeMessage):
+        async def reply_document(self, f, filename=None, **kw):
+            raise TimedOut("Timed out")
+
+    slow = Slow()
+    run(bot.watch_job(make_app(job_handler(["done"])), slow, {"id": "j1", "state": "queued", "title": "T"}))
+    assert slow.edits[-1].startswith("⚠️ VIDEO downloaded but not sent")
