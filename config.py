@@ -1,8 +1,31 @@
-"""Settings, read from environment variables (or a .env file loaded by the caller)."""
+"""Settings from environment variables, with `.env` (next to this file) filling in anything not already set."""
 from __future__ import annotations
 
 import os
 from dataclasses import dataclass
+from pathlib import Path
+
+
+DOTENV = Path(__file__).with_name(".env")
+
+
+def load_dotenv(path: Path | None = DOTENV) -> None:
+    """Minimal KEY=VALUE reader. Real environment variables win; empty values are ignored."""
+    if path is None:
+        return
+    try:
+        lines = path.read_text(encoding="utf-8-sig").splitlines()
+    except OSError:
+        return
+    for line in lines:
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = (part.strip() for part in line.split("=", 1))
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        if key and value:
+            os.environ.setdefault(key, value)
 
 
 def _int_set(raw: str) -> frozenset[int]:
@@ -15,25 +38,25 @@ class Config:
     allowed_users: frozenset[int]
     stashd_url: str = "http://localhost:8000"
     stashd_password: str = ""
-    public_url: str = ""          # how YOU reach Stashd from your phone (e.g. a Tailscale URL)
-    auto_download: bool = True   # a plain link downloads straight away; False shows the format buttons
-    default_video_quality: str = "1080p"  # used by /video when you give no quality
-    default_audio_quality: str = "mp3"    # used by /audio
-    upload_limit_mb: int = 50     # Telegram cloud Bot API limit; raise only with a local Bot API server
-    poll_seconds: float = 3.0     # how often a running job is checked
-    edit_seconds: float = 3.0     # minimum gap between edits of the status message
+    public_url: str = ""
+    auto_download: bool = True
+    default_video_quality: str = "1080p"
+    default_audio_quality: str = "mp3"
+    upload_limit_mb: int = 50   # Telegram cloud Bot API limit
+    poll_seconds: float = 3.0
+    edit_seconds: float = 3.0
     cooldown_seconds: float = 2.0 # minimum gap between link submissions per user
     max_wait_seconds: int = 4 * 3600
 
     @classmethod
-    def from_env(cls) -> "Config":
+    def from_env(cls, dotenv: Path | None = DOTENV) -> "Config":
+        load_dotenv(dotenv)
         token = os.environ.get("BOT_TOKEN", "").strip()
         users = _int_set(os.environ.get("ALLOWED_USERS", ""))
         if not token:
-            raise SystemExit("BOT_TOKEN is not set")
+            raise SystemExit("BOT_TOKEN is not set: put it in .env or the environment")
         if not users:
-            # Without an allowlist anyone who finds the bot could use your server.
-            raise SystemExit("ALLOWED_USERS is empty - refusing to start an open bot")
+            raise SystemExit("ALLOWED_USERS is empty: set your Telegram user id in .env (ask @userinfobot)")
         return cls(
             bot_token=token,
             allowed_users=users,

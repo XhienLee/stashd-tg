@@ -17,7 +17,7 @@ class StashdError(Exception):
         super().__init__(title)
         self.title, self.message, self.code, self.retryable = title, message, code, retryable
 
-    def __str__(self) -> str:  # shown to the user
+    def __str__(self) -> str:
         return f"{self.title}. {self.message}" if self.message else self.title
 
 
@@ -92,7 +92,7 @@ class Stashd:
         return (await self._req("GET", "/system")).json()
 
     async def fetch_file(self, jid: str, dest_dir: str | None = None) -> Path:
-        """Stream the finished file to disk (never into memory). Caller deletes the directory."""
+        """Stream the file to disk, not memory. The caller deletes the directory."""
         d = Path(tempfile.mkdtemp(prefix="stashd-tg-", dir=dest_dir))
         out = d / "file"
         try:

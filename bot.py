@@ -1,11 +1,6 @@
-"""Stashd Telegram bot (long polling).
+"""Stashd Telegram bot (long polling): sends links to Stashd and returns the finished file.
 
-Flow: you send a link -> bot asks Stashd to /probe it -> you pick a quality ->
-bot creates a Stashd job and edits ONE status message while it runs -> when it
-finishes the bot uploads the file (if it fits Telegram's limit) or sends a link.
-
-The bot only makes OUTBOUND connections (to Telegram and to Stashd), so it works
-from localhost with no open ports.
+It only makes outbound connections, so it works from localhost with no open ports.
 """
 from __future__ import annotations
 
@@ -28,13 +23,12 @@ from tg_client import TERMINAL, Stashd, StashdError, qualities
 log = logging.getLogger("stashd-tg")
 
 URL_RE = re.compile(r"https?://[^\s<>\"']+", re.I)
-DEFAULT_VIDEO = ["1080p", "720p", "480p"]   # the values Stashd and the browser extension use
+DEFAULT_VIDEO = ["1080p", "720p", "480p"]
 DEFAULT_AUDIO = ["mp3", "m4a"]
 QUALITY_RE = re.compile(r"^(?:\d{3,4}p|mp3|m4a)$", re.I)
 PENDING_TTL = 3600
 
 
-# ----------------------------------------------------------------- pure helpers
 
 def extract_url(text: str) -> str | None:
     m = URL_RE.search(text or "")
@@ -82,7 +76,6 @@ def fmt_job(job: dict) -> str:
 
 
 def pick_quality(probe: dict, kind: str, wanted: str) -> str:
-    """Use `wanted` if Stashd offers it; otherwise the closest sensible one."""
     quals = qualities(probe, kind)
     if not quals or wanted in quals:
         return wanted
@@ -126,7 +119,6 @@ def job_keyboard(jid: str, state: str) -> InlineKeyboardMarkup | None:
     return None
 
 
-# ------------------------------------------------------------------- app state
 
 def _cfg(ctx: ContextTypes.DEFAULT_TYPE) -> Config:
     return ctx.application.bot_data["cfg"]
@@ -154,7 +146,6 @@ def _put_pending(ctx: ContextTypes.DEFAULT_TYPE, **data: Any) -> str:
     return token
 
 
-# -------------------------------------------------------------------- handlers
 
 async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     if not _allowed(update, ctx):
@@ -179,7 +170,6 @@ async def _cooldown_ok(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> bool:
 
 
 async def _show_menu(update: Update, ctx: ContextTypes.DEFAULT_TYPE, url: str) -> None:
-    """Probe the link and let the user pick a format with buttons."""
     wait = await update.message.reply_text("🔎 Checking link…")
     try:
         probe = await _stashd(ctx).probe(url)
@@ -196,7 +186,6 @@ async def _show_menu(update: Update, ctx: ContextTypes.DEFAULT_TYPE, url: str) -
 
 async def _download_now(update: Update, ctx: ContextTypes.DEFAULT_TYPE, url: str, kind: str,
                         wanted: str | None) -> None:
-    """Probe, pick a quality (wanted, else the configured default) and queue it straight away."""
     cfg = _cfg(ctx)
     wait = await update.message.reply_text("🔎 Checking link…")
     try:
@@ -210,7 +199,6 @@ async def _download_now(update: Update, ctx: ContextTypes.DEFAULT_TYPE, url: str
 
 
 async def on_link(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
-    """A plain message with a link: download it right away (or show the menu if AUTO_DOWNLOAD=0)."""
     if not _allowed(update, ctx) or not update.message:
         return
     url = extract_url(update.message.text or "")
@@ -226,7 +214,6 @@ async def on_link(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def cmd_formats(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
-    """/formats <link>: choose the format with buttons instead of downloading at once."""
     if not _allowed(update, ctx) or not update.message:
         return
     url, _ = parse_quick_args(list(ctx.args or []))
@@ -253,7 +240,6 @@ async def on_choice(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def _start_job(ctx: ContextTypes.DEFAULT_TYPE, message: Any, url: str, kind: str, quality: str) -> bool:
-    """Create the Stashd job and hand `message` (edited in place) to a watcher."""
     try:
         job = await _stashd(ctx).create_job(url, kind, quality)
     except StashdError as e:
@@ -265,7 +251,6 @@ async def _start_job(ctx: ContextTypes.DEFAULT_TYPE, message: Any, url: str, kin
 
 
 async def cmd_quick(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
-    """/audio <link> [mp3|m4a] and /video <link> [720p]: download at once, no buttons."""
     if not _allowed(update, ctx) or not update.message:
         return
     kind = "audio" if update.message.text.lstrip("/").lower().startswith("audio") else "video"
@@ -337,10 +322,8 @@ async def cmd_status(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         f"Storage: {fmt_size(sto.get('used'))} used of {fmt_size(sto.get('total'))}")
 
 
-# ------------------------------------------------------- progress + delivery
 
 def start_watch(app: Application, message: Any, job: dict) -> None:
-    """Run the watcher as its own task so other updates keep flowing."""
     task = asyncio.create_task(watch_job(app, message, job))
     tasks: set = app.bot_data.setdefault("tasks", set())
     tasks.add(task)
@@ -353,7 +336,7 @@ async def _safe_edit(message: Any, text: str, markup: InlineKeyboardMarkup | Non
     except BadRequest as e:
         if "not modified" not in str(e).lower():
             log.warning("edit failed: %s", e)
-    except TelegramError as e:  # rate limits, network blips: next tick retries
+    except TelegramError as e:
         log.warning("edit failed: %s", e)
 
 
@@ -374,7 +357,7 @@ async def watch_job(app: Application, message: Any, job: dict) -> None:
                 if e.code == "unauthorized":
                     await _safe_edit(message, f"❌ {e}", None)
                     return
-                continue  # transient: try again next tick
+                continue
             text = fmt_job(job)
             if text != shown and time.monotonic() - last_edit >= cfg.edit_seconds:
                 await _safe_edit(message, text, job_keyboard(jid, job.get("state", "")))
@@ -384,7 +367,7 @@ async def watch_job(app: Application, message: Any, job: dict) -> None:
             await deliver(app, message, job)
     except asyncio.CancelledError:
         raise
-    except Exception:  # never let a watcher die silently
+    except Exception:
         log.exception("watcher for %s crashed", jid)
         await _safe_edit(message, "❌ Internal bot error - see the bot log.", None)
 
@@ -432,14 +415,12 @@ async def _send_link(message: Any, cfg: Config, job: dict, size: int) -> None:
                                  "Open Stashd to download it (set STASHD_PUBLIC_URL to get a link here).")
 
 
-# ------------------------------------------------------------------- wiring
 
 async def on_error(update: object, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     log.error("unhandled error", exc_info=ctx.error)
 
 
 async def post_init(app: Application) -> None:
-    # Profile text shown on the bot's page and in its empty chat (needs a normal network call; failures are non-fatal).
     try:
         await app.bot.set_my_short_description("Private downloader for my Stashd server")
         await app.bot.set_my_description(

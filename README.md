@@ -6,7 +6,7 @@ Send a link, pick a format, get the file. Long polling: no public URL, no open p
 ## Setup
 1. `@BotFather` -> `/newbot` -> copy the token. `@userinfobot` -> your numeric id.
 2. Set `STASHD_PASSWORD` in Stashd's `.env` and restart Stashd.
-3. `cp .env.example .env` and fill in `BOT_TOKEN`, `ALLOWED_USERS`, `STASHD_PASSWORD`.
+3. `cp .env.example .env` (Windows: `copy .env.example .env`) and fill in `BOT_TOKEN`, `ALLOWED_USERS`, `STASHD_PASSWORD`. The bot reads `.env` from its own folder; real environment variables take priority.
 4. Run:
    ```bash
    pip install -r requirements.txt

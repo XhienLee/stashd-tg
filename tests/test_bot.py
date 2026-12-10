@@ -59,9 +59,9 @@ def test_config_refuses_open_bot(monkeypatch):
     monkeypatch.setenv("BOT_TOKEN", "t")
     monkeypatch.delenv("ALLOWED_USERS", raising=False)
     with pytest.raises(SystemExit):
-        Config.from_env()
+        Config.from_env(dotenv=None)
     monkeypatch.setenv("ALLOWED_USERS", "1, 2")
-    assert Config.from_env().allowed_users == frozenset({1, 2})
+    assert Config.from_env(dotenv=None).allowed_users == frozenset({1, 2})
 
 
 # --------------------------------------------------------------------- client
@@ -340,3 +340,14 @@ def test_formats_command_always_shows_menu_and_commands_still_work():
 def test_message_without_link_gets_hint():
     out, created = _send(bot.on_link, "hello")
     assert out.replies == ["Send me a link (http/https)."] and not created
+
+
+def test_dotenv_fills_unset_values_only(tmp_path, monkeypatch):
+    f = tmp_path / ".env"
+    f.write_text('\ufeff# comment\nBOT_TOKEN="abc:def"\nALLOWED_USERS=5, 6\nSTASHD_PASSWORD=\nUPLOAD_LIMIT_MB=7\n', encoding="utf-8")
+    for k in ("BOT_TOKEN", "ALLOWED_USERS", "STASHD_PASSWORD"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("UPLOAD_LIMIT_MB", "9")
+    c = Config.from_env(dotenv=f)
+    assert (c.bot_token, c.allowed_users, c.stashd_password) == ("abc:def", frozenset({5, 6}), "")
+    assert c.upload_limit_mb == 9
