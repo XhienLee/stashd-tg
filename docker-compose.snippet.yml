@@ -4,5 +4,12 @@
     env_file: ./stashd-tg/.env
     environment:
       STASHD_URL: http://stashd:8000
+      STATE_FILE: /data/state.json    # downloads in progress survive a rebuild only if this folder is a volume
+    volumes:
+      - stashd-tg-state:/data         # a named volume keeps the right owner; also add the two lines below at the top level
     depends_on: [stashd]
     restart: unless-stopped
+
+# At the top level of the same docker-compose.yml:
+# volumes:
+#   stashd-tg-state:

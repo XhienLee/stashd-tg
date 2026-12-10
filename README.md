@@ -39,7 +39,7 @@ The bot also switches Telegram's menu button (left of the message box) to the co
 - With `ALLOWED_USERS=*` each download belongs to the person who started it: others cannot cancel or retry it and `/queue` shows only their own. `ADMIN_USERS` (numeric ids) may see and manage everything, and `MAX_ACTIVE_PER_USER` (default 3 in this mode) limits how many downloads one person can have running.
 - Downloads in progress survive a bot restart: the bot saves which message shows which download in `state.json` (change the place with `STATE_FILE`) and picks them up again on start. Messages sent while it was down are handled when it comes back.
 - The bot answers only in private chats, never in groups, so files and queues are not shown to a whole group.
-- `ALLOWED_USERS=*` lets anyone use the bot. Then strangers can queue downloads on your Stashd server (your IP, disk and bandwidth), and `/queue` and `/status` show the shared queue and server state to everyone. A warning is logged at startup.
+- `ALLOWED_USERS=*` lets anyone use the bot. Then strangers can queue downloads on your Stashd server (your IP, disk and bandwidth), and `/status` shows the server state to everyone (`/queue` shows each person only their own downloads, see below). A warning is logged at startup.
 - Files up to `UPLOAD_LIMIT_MB` (50) are uploaded to the chat. Bigger files get a link built from `STASHD_PUBLIC_URL`
   (needs Stashd reachable from your phone, e.g. via Tailscale; Stashd will ask for its password).
 - Every file passes through Telegram's servers when uploaded.
