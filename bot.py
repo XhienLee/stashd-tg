@@ -28,8 +28,9 @@ from stashd_client import TERMINAL, Stashd, StashdError, qualities
 log = logging.getLogger("stashd-tg")
 
 URL_RE = re.compile(r"https?://[^\s<>\"']+", re.I)
-DEFAULT_VIDEO = ["720p", "1080p"]
-DEFAULT_AUDIO = ["mp3"]
+DEFAULT_VIDEO = ["1080p", "720p", "480p"]   # the values Stashd and the browser extension use
+DEFAULT_AUDIO = ["mp3", "m4a"]
+QUALITY_RE = re.compile(r"^(?:\d{3,4}p|mp3|m4a)$", re.I)
 PENDING_TTL = 3600
 
 
@@ -71,13 +72,35 @@ def fmt_job(job: dict) -> str:
         eta = job.get("eta_s")
         extra += f" · ETA {fmt_duration(eta)}" if eta else ""
         return f"⬇️ {title}\n{job.get('percent') or 0:.0f}%{extra}"
-    icons = {"queued": "🕒 Queued", "extracting": "🔎 Reading page", "processing": "⚙️ Processing",
+    icons = {"queued": "🕒 Queued", "extracting": "🔎 Extracting", "processing": "⚙️ Processing",
              "done": "✅ Done", "cancelled": "🚫 Cancelled", "expired": "⌛ Expired", "failed": "❌ Failed"}
     line = icons.get(state, state)
     if state == "failed":
         detail = job.get("error_detail") or job.get("error_code") or ""
         line += f": {detail}" if detail else ""
     return f"{line}\n{title}"
+
+
+def pick_quality(probe: dict, kind: str, wanted: str) -> str:
+    """Use `wanted` if Stashd offers it; otherwise the closest sensible one."""
+    quals = qualities(probe, kind)
+    if not quals or wanted in quals:
+        return wanted
+    if kind == "video":
+        def height(q: str) -> int:
+            m = re.match(r"(\d+)", q)
+            return int(m.group(1)) if m else 0
+        want = height(wanted)
+        below = sorted((q for q in quals if 0 < height(q) <= want), key=height, reverse=True)
+        return below[0] if below else quals[0]
+    return quals[0]
+
+
+def parse_quick_args(args: list[str]) -> tuple[str | None, str | None]:
+    """'/video 720p <url>' or '/video <url> 720p' -> (url, quality or None)."""
+    url = extract_url(" ".join(args))
+    quality = next((a.lower() for a in args if QUALITY_RE.match(a)), None)
+    return url, quality
 
 
 def choice_keyboard(token: str, probe: dict) -> InlineKeyboardMarkup:
@@ -137,35 +160,81 @@ async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     if not _allowed(update, ctx):
         return
     await update.message.reply_text(
-        "Send me a video link and I'll fetch it with Stashd.\n\n"
+        "Send me a link and I'll download it with Stashd.\n\n"
+        "/video <link> [720p] – video at a quality you choose\n"
+        "/audio <link> [m4a] – audio only\n"
+        "/formats <link> – pick the format with buttons\n"
         "/queue – active downloads\n/status – server status\n/help – this message")
 
 
-async def on_link(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
-    if not _allowed(update, ctx) or not update.message:
-        return
-    cfg, st = _cfg(ctx), _stashd(ctx)
-    url = extract_url(update.message.text or "")
-    if not url:
-        await update.message.reply_text("Send me a link (http/https).")
-        return
+async def _cooldown_ok(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> bool:
+    cfg = _cfg(ctx)
     last: dict = ctx.application.bot_data.setdefault("last", {})
     uid, now = update.effective_user.id, time.monotonic()
     if now - last.get(uid, -1e9) < cfg.cooldown_seconds:
         await update.message.reply_text("Slow down a little 🙂")
-        return
+        return False
     last[uid] = now
+    return True
+
+
+async def _show_menu(update: Update, ctx: ContextTypes.DEFAULT_TYPE, url: str) -> None:
+    """Probe the link and let the user pick a format with buttons."""
     wait = await update.message.reply_text("🔎 Checking link…")
     try:
-        probe = await st.probe(url)
+        probe = await _stashd(ctx).probe(url)
     except StashdError as e:
         await wait.edit_text(f"❌ {e}")
         return
-    token = _put_pending(ctx, url=probe.get("canonical_url") or url, title=probe.get("title") or url, user=uid)
+    token = _put_pending(ctx, url=probe.get("canonical_url") or url, title=probe.get("title") or url,
+                         user=update.effective_user.id)
     text = (f"{probe.get('title') or url}\n"
             f"{probe.get('uploader') or probe.get('site') or ''} · {fmt_duration(probe.get('duration'))}\n\n"
             "Choose a format:")
     await wait.edit_text(text, reply_markup=choice_keyboard(token, probe))
+
+
+async def _download_now(update: Update, ctx: ContextTypes.DEFAULT_TYPE, url: str, kind: str,
+                        wanted: str | None) -> None:
+    """Probe, pick a quality (wanted, else the configured default) and queue it straight away."""
+    cfg = _cfg(ctx)
+    wait = await update.message.reply_text("🔎 Checking link…")
+    try:
+        probe = await _stashd(ctx).probe(url)
+    except StashdError as e:
+        await wait.edit_text(f"❌ {e}")
+        return
+    default = cfg.default_video_quality if kind == "video" else cfg.default_audio_quality
+    quality = pick_quality(probe, kind, wanted or default)
+    await _start_job(ctx, wait, probe.get("canonical_url") or url, kind, quality)
+
+
+async def on_link(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    """A plain message with a link: download it right away (or show the menu if AUTO_DOWNLOAD=0)."""
+    if not _allowed(update, ctx) or not update.message:
+        return
+    url = extract_url(update.message.text or "")
+    if not url:
+        await update.message.reply_text("Send me a link (http/https).")
+        return
+    if not await _cooldown_ok(update, ctx):
+        return
+    if _cfg(ctx).auto_download:
+        await _download_now(update, ctx, url, "video", None)
+    else:
+        await _show_menu(update, ctx, url)
+
+
+async def cmd_formats(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    """/formats <link>: choose the format with buttons instead of downloading at once."""
+    if not _allowed(update, ctx) or not update.message:
+        return
+    url, _ = parse_quick_args(list(ctx.args or []))
+    if not url:
+        await update.message.reply_text("Usage: /formats <link>")
+        return
+    if await _cooldown_ok(update, ctx):
+        await _show_menu(update, ctx, url)
 
 
 async def on_choice(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
@@ -179,14 +248,34 @@ async def on_choice(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         await q.answer("This menu expired - send the link again.", show_alert=True)
         return
     await q.answer("Queued")
+    if await _start_job(ctx, q.message, item["url"], kind, quality):
+        ctx.application.bot_data["pending"].pop(token, None)
+
+
+async def _start_job(ctx: ContextTypes.DEFAULT_TYPE, message: Any, url: str, kind: str, quality: str) -> bool:
+    """Create the Stashd job and hand `message` (edited in place) to a watcher."""
     try:
-        job = await _stashd(ctx).create_job(item["url"], kind, quality)
+        job = await _stashd(ctx).create_job(url, kind, quality)
     except StashdError as e:
-        await q.edit_message_text(f"❌ {e}")
+        await message.edit_text(f"❌ {e}")
+        return False
+    await message.edit_text(fmt_job(job), reply_markup=job_keyboard(job["id"], job["state"]))
+    start_watch(ctx.application, message, job)
+    return True
+
+
+async def cmd_quick(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    """/audio <link> [mp3|m4a] and /video <link> [720p]: download at once, no buttons."""
+    if not _allowed(update, ctx) or not update.message:
         return
-    ctx.application.bot_data["pending"].pop(token, None)
-    await q.edit_message_text(fmt_job(job), reply_markup=job_keyboard(job["id"], job["state"]))
-    start_watch(ctx.application, q.message, job)
+    kind = "audio" if update.message.text.lstrip("/").lower().startswith("audio") else "video"
+    url, wanted = parse_quick_args(list(ctx.args or []))
+    if not url:
+        hint = "[720p]" if kind == "video" else "[m4a]"
+        await update.message.reply_text(f"Usage: /{kind} <link> {hint}")
+        return
+    if await _cooldown_ok(update, ctx):
+        await _download_now(update, ctx, url, kind, wanted)
 
 
 async def on_cancel(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
@@ -350,7 +439,18 @@ async def on_error(update: object, ctx: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def post_init(app: Application) -> None:
-    await app.bot.set_my_commands([("queue", "Active downloads"), ("status", "Server status"), ("help", "Help")])
+    # Profile text shown on the bot's page and in its empty chat (needs a normal network call; failures are non-fatal).
+    try:
+        await app.bot.set_my_short_description("Private downloader for my Stashd server")
+        await app.bot.set_my_description(
+            "Send a link and I'll download it with Stashd.\n\n"
+            "Video: just paste the link\nAudio: /audio <link>\nPick a format: /formats <link>")
+    except TelegramError as e:
+        log.warning("could not set bot description: %s", e)
+    await app.bot.set_my_commands([("video", "Download video: /video <link> [720p]"),
+                                   ("audio", "Download audio: /audio <link> [m4a]"),
+                                   ("formats", "Pick a format: /formats <link>"),
+                                   ("queue", "Active downloads"), ("status", "Server status"), ("help", "Help")])
 
 
 async def post_shutdown(app: Application) -> None:
@@ -365,6 +465,8 @@ def build_app(cfg: Config, stashd: Stashd | None = None) -> Application:
     app.bot_data["cfg"] = cfg
     app.bot_data["stashd"] = stashd or Stashd(cfg.stashd_url, cfg.stashd_password)
     app.add_handler(CommandHandler(["start", "help"], cmd_start))
+    app.add_handler(CommandHandler(["video", "audio"], cmd_quick))
+    app.add_handler(CommandHandler("formats", cmd_formats))
     app.add_handler(CommandHandler("queue", cmd_queue))
     app.add_handler(CommandHandler("status", cmd_status))
     app.add_handler(CallbackQueryHandler(on_choice, pattern=r"^q:"))

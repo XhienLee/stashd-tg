@@ -18,7 +18,7 @@ class StashdError(Exception):
         self.title, self.message, self.code, self.retryable = title, message, code, retryable
 
     def __str__(self) -> str:  # shown to the user
-        return f"{self.title}: {self.message}" if self.message else self.title
+        return f"{self.title}. {self.message}" if self.message else self.title
 
 
 def _label(item: Any) -> str | None:

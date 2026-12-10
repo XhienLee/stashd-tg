@@ -84,7 +84,7 @@ def test_client_sends_basic_auth_and_maps_errors():
         c = client(handler)
         with pytest.raises(StashdError) as ei:
             await c.probe("http://x")
-        assert str(ei.value) == "Bad link: not allowed" and ei.value.code == "bad_url"
+        assert str(ei.value) == "Bad link. not allowed" and ei.value.code == "bad_url"
         assert (await c.job("j1"))["id"] == "j1"
         await c.aclose()
 
@@ -203,3 +203,140 @@ def test_unauthorised_user_is_ignored():
         return sent
 
     assert run(go()) == []
+
+
+# ------------------------------------------------------------- quick commands
+
+def test_pick_quality():
+    probe = {"video_qualities": ["720p", "480p"], "audio_qualities": ["m4a"]}
+    assert bot.pick_quality(probe, "video", "720p") == "720p"
+    assert bot.pick_quality(probe, "video", "1080p") == "720p"   # closest below
+    assert bot.pick_quality(probe, "video", "360p") == "720p"    # nothing below: first offered
+    assert bot.pick_quality(probe, "audio", "mp3") == "m4a"
+    assert bot.pick_quality({}, "video", "1080p") == "1080p"     # no info: trust the request
+
+
+def test_parse_quick_args():
+    assert bot.parse_quick_args(["720p", "https://youtu.be/x"]) == ("https://youtu.be/x", "720p")
+    assert bot.parse_quick_args(["https://youtu.be/x", "M4A"]) == ("https://youtu.be/x", "m4a")
+    assert bot.parse_quick_args(["https://youtu.be/x"]) == ("https://youtu.be/x", None)
+    assert bot.parse_quick_args(["hello"]) == (None, None)
+
+
+def _quick(text, args, created, user=1, probe=None):
+    async def go():
+        def handler(req):
+            if req.url.path.endswith("/probe"):
+                return httpx.Response(200, json=probe or {"canonical_url": "https://c/x", "video_qualities": ["1080p", "720p"],
+                                                          "audio_qualities": ["mp3", "m4a"]})
+            body = __import__("json").loads(req.content)
+            created.append(body)
+            return httpx.Response(201, json={"id": "j9", "state": "queued", "title": "T"})
+
+        app = SimpleNamespace(bot_data={"cfg": cfg(default_video_quality="1080p"), "stashd": client(handler)})
+        ctx = SimpleNamespace(application=app, args=args)
+        msg = FakeMessage()
+        sent = SimpleNamespace(edit_text=msg.edit_text)
+
+        async def reply(t, **kw):
+            msg.replies.append(t)
+            return sent
+        upd = SimpleNamespace(effective_user=SimpleNamespace(id=user),
+                              message=SimpleNamespace(text=text, reply_text=reply))
+        started = []
+        orig = bot.start_watch
+        bot.start_watch = lambda a, m, j: started.append(j["id"])
+        try:
+            await bot.cmd_quick(upd, ctx)
+        finally:
+            bot.start_watch = orig
+        return msg, started
+    return run(go())
+
+
+def test_video_shortcut_uses_default_and_skips_buttons():
+    created = []
+    msg, started = _quick("/video", ["https://youtu.be/x"], created)
+    assert created == [{"url": "https://c/x", "kind": "video", "quality": "1080p"}]
+    assert started == ["j9"]
+
+
+def test_video_shortcut_with_quality_and_audio_shortcut():
+    created = []
+    _quick("/video@MyBot", ["720p", "https://youtu.be/x"], created)
+    _quick("/audio", ["https://youtu.be/x"], created)
+    _quick("/audio", ["https://youtu.be/x", "m4a"], created)
+    assert [(c["kind"], c["quality"]) for c in created] == [("video", "720p"), ("audio", "mp3"), ("audio", "m4a")]
+
+
+def test_shortcut_without_link_shows_usage_and_unauthorised_ignored():
+    created = []
+    msg, started = _quick("/audio", [], created)
+    assert msg.replies[0].startswith("Usage: /audio") and not created
+    msg2, _ = _quick("/video", ["https://youtu.be/x"], created, user=999)
+    assert msg2.replies == [] and not created
+
+
+# ------------------------------------------------- plain links and /formats
+
+def _send(fn, text, args=None, created=None, user=1, **cfgkw):
+    created = created if created is not None else []
+
+    async def go():
+        def handler(req):
+            if req.url.path.endswith("/probe"):
+                return httpx.Response(200, json={"canonical_url": "https://c/x", "title": "T", "duration": 65,
+                                                 "video_qualities": ["1080p", "720p"], "audio_qualities": ["mp3"]})
+            created.append(__import__("json").loads(req.content))
+            return httpx.Response(201, json={"id": "j9", "state": "queued", "title": "T"})
+
+        app = SimpleNamespace(bot_data={"cfg": cfg(**cfgkw), "stashd": client(handler)})
+        ctx = SimpleNamespace(application=app, args=args or [])
+        out = SimpleNamespace(edits=[], markups=[], replies=[])
+
+        async def edit(t, reply_markup=None):
+            out.edits.append(t)
+            out.markups.append(reply_markup)
+        sent = SimpleNamespace(edit_text=edit)
+
+        async def reply(t, **kw):
+            out.replies.append(t)
+            return sent
+        upd = SimpleNamespace(effective_user=SimpleNamespace(id=user),
+                              message=SimpleNamespace(text=text, reply_text=reply))
+        started = []
+        orig = bot.start_watch
+        bot.start_watch = lambda a, m, j: started.append(j["id"])
+        try:
+            await fn(upd, ctx)
+        finally:
+            bot.start_watch = orig
+        out.started = started
+        return out
+    return run(go()), created
+
+
+def test_plain_link_downloads_immediately_as_video():
+    out, created = _send(bot.on_link, "get this https://youtu.be/x please")
+    assert created == [{"url": "https://c/x", "kind": "video", "quality": "1080p"}]
+    assert out.started == ["j9"]
+
+
+def test_plain_link_shows_menu_when_auto_download_off():
+    out, created = _send(bot.on_link, "https://youtu.be/x", auto_download=False)
+    assert not created and out.started == []
+    assert out.edits[-1].endswith("Choose a format:") and out.markups[-1] is not None
+
+
+def test_formats_command_always_shows_menu_and_commands_still_work():
+    out, created = _send(bot.cmd_formats, "/formats", ["https://youtu.be/x"])
+    assert not created and out.markups[-1] is not None
+    out2, created2 = _send(bot.cmd_quick, "/audio", ["https://youtu.be/x"])
+    assert created2 == [{"url": "https://c/x", "kind": "audio", "quality": "mp3"}]
+    out3, _ = _send(bot.cmd_formats, "/formats", [])
+    assert out3.replies == ["Usage: /formats <link>"]
+
+
+def test_message_without_link_gets_hint():
+    out, created = _send(bot.on_link, "hello")
+    assert out.replies == ["Send me a link (http/https)."] and not created

@@ -15,7 +15,17 @@ Send a link, pick a format, get the file. Long polling: no public URL, no open p
    or with Docker, add `docker-compose.snippet.yml` to Stashd's compose file and run `docker compose up -d`.
 
 ## Commands
-Send any link, or `/queue` (active downloads), `/status` (workers, engine, disk), `/help`.
+**Send a link and the bot downloads it at once** (video at `DEFAULT_VIDEO_QUALITY`). Set `AUTO_DOWNLOAD=0` to get format buttons instead. Commands always work too:
+
+| Command | What it does |
+|---|---|
+| `/video <link>` | Downloads video at once at `DEFAULT_VIDEO_QUALITY` (default `1080p`) |
+| `/video <link> 720p` | Same, at a quality you name (`1080p`, `720p`, `480p`). If Stashd doesn't offer it, the closest lower one is used |
+| `/audio <link>` | Downloads audio at once as `DEFAULT_AUDIO_QUALITY` (default `mp3`) |
+| `/audio <link> m4a` | Same, as `m4a` |
+| `/formats <link>` | Shows format buttons instead of downloading at once |
+| `/queue` | Active downloads |
+| `/status` | Workers, engine, disk |
 
 ## Behaviour and limits
 - Only ids in `ALLOWED_USERS` are served; everyone else is ignored. The bot refuses to start with an empty list.
