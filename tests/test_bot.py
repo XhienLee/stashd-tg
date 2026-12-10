@@ -37,7 +37,8 @@ def test_formatters():
     assert bot.fmt_duration(3725) == "1:02:05" and bot.fmt_duration(65) == "1:05" and bot.fmt_duration(None) == "?"
     assert bot.fmt_size(1536) == "1.5 KB"
     assert "42%" in bot.fmt_job({"state": "downloading", "percent": 42, "title": "T"})
-    assert "boom" in bot.fmt_job({"state": "failed", "error_detail": "boom", "title": "T"})
+    assert "Login required. Sign in first" in bot.fmt_job(
+        {"state": "failed", "title": "T", "error": {"code": "login", "title": "Login required", "message": "Sign in first"}})
 
 
 def test_qualities_accepts_strings_and_objects():
@@ -465,7 +466,7 @@ def test_menu_buttons_reply_with_queue_and_status():
         if req.url.path.endswith("/jobs"):
             return httpx.Response(200, json=[{"id": "a", "state": "downloading", "title": "Vid", "percent": 10}])
         return httpx.Response(200, json={"workers": {"busy": 1, "total": 3}, "engine": {"name": "yt-dlp", "version": "1"},
-                                         "storage": {"used": 1024, "total": 2048}})
+                                         "storage": {"used_bytes": 1024, "total_bytes": 2048}})
 
     async def go(data):
         replies = []
@@ -481,7 +482,8 @@ def test_menu_buttons_reply_with_queue_and_status():
         return replies
 
     assert "Vid" in run(go("m:queue"))[0]
-    assert "Workers busy: 1/3" in run(go("m:status"))[0]
+    status = run(go("m:status"))[0]
+    assert "Workers busy: 1/3" in status and "1.0 KB used of 2.0 KB" in status
 
 
 def test_post_init_switches_menu_button_to_command_list():
@@ -566,3 +568,111 @@ def test_highest_button_resolves_to_the_best_quality():
             bot.start_watch = orig
         return created
     assert run(go()) == [{"url": "https://c/x", "kind": "video", "quality": "1080p"}]
+
+
+def test_outcomes_are_logged_with_the_user(caplog):
+    caplog.set_level("INFO", logger="stashd-tg")
+    app = make_app(job_handler(["downloading", "done"]))
+    msg = FakeMessage()
+    msg.chat_id = 42
+    run(bot.watch_job(app, msg, {"id": "j1", "state": "queued", "title": "T"}))
+    lines = [r.getMessage() for r in caplog.records]
+    assert any(l.startswith("user 42 | job j1 done: t.mp4") for l in lines)
+    assert any(l.startswith("user 42 | job j1 uploaded to Telegram: t.mp4") for l in lines)
+
+
+def test_failures_are_logged_as_warnings(caplog):
+    caplog.set_level("INFO", logger="stashd-tg")
+    app = make_app(job_handler(["failed"]))
+    msg = FakeMessage()
+    msg.chat_id = 42
+    run(bot.watch_job(app, msg, {"id": "j1", "state": "queued", "title": "T"}))
+    assert any(r.levelname == "WARNING" and "job j1 failed" in r.getMessage() and r.getMessage().startswith("user 42")
+               for r in caplog.records)
+
+    caplog.clear()
+
+    def handler(req):
+        return httpx.Response(422, json={"error": {"code": "bad_url", "title": "Bad link", "message": "nope"}})
+    app2 = SimpleNamespace(bot_data={"cfg": cfg(), "stashd": client(handler)})
+    ctx = SimpleNamespace(application=app2)
+    out = FakeMessage()
+    out.chat_id = 42
+    run(bot._start_job(ctx, out, "https://x/y", "video", "720p"))
+    assert any(r.levelname == "WARNING" and r.getMessage().startswith("user 42 | job rejected: Bad link. nope | video 720p")
+               for r in caplog.records)
+
+
+def _menu(probe, photo_error=None):
+    async def go():
+        def handler(req):
+            return httpx.Response(200, json=probe)
+
+        calls = []
+
+        async def edit(t, reply_markup=None):
+            calls.append(("edit_text", t))
+
+        async def delete():
+            calls.append(("delete",))
+        wait = SimpleNamespace(edit_text=edit, delete=delete)
+
+        async def reply(t, **kw):
+            return wait
+
+        async def reply_photo(photo=None, caption=None, reply_markup=None):
+            if photo_error:
+                raise photo_error
+            calls.append(("photo", photo, caption, reply_markup is not None))
+        app = SimpleNamespace(bot_data={"cfg": cfg(), "stashd": client(handler)})
+        upd = SimpleNamespace(effective_user=SimpleNamespace(id=1),
+                              message=SimpleNamespace(reply_text=reply, reply_photo=reply_photo))
+        await bot._show_menu(upd, SimpleNamespace(application=app), "https://youtu.be/x")
+        return calls
+    return run(go())
+
+
+def test_menu_is_a_photo_card_when_the_link_has_a_thumbnail():
+    calls = _menu({"title": "T", "thumbnail": "https://i.ytimg.com/a.jpg", "video_qualities": ["720p"]})
+    assert calls[0][:2] == ("photo", "https://i.ytimg.com/a.jpg") and calls[0][3] is True
+    assert calls[0][2].endswith("Choose a format:") and calls[1] == ("delete",)
+
+
+def test_menu_falls_back_to_text_without_or_when_thumbnail_fails():
+    from telegram.error import BadRequest
+    assert _menu({"title": "T"})[0][0] == "edit_text"
+    assert _menu({"title": "T", "thumbnail": "http://insecure/a.jpg"})[0][0] == "edit_text"
+    assert _menu({"title": "T", "thumbnail": "https://x/a.jpg"}, photo_error=BadRequest("wrong file"))[0][0] == "edit_text"
+
+
+def test_status_edits_go_to_the_caption_of_a_photo_card():
+    async def go():
+        got = []
+
+        async def cap(caption=None, reply_markup=None):
+            got.append(caption)
+        await bot._edit(SimpleNamespace(photo=[1], edit_caption=cap), "x" * 2000)
+        return got
+    assert len(run(go())[0]) == 1000
+
+
+def test_upload_shows_progress_status_then_sent():
+    app = make_app(job_handler(["done"]))
+    msg = FakeMessage()
+    run(bot.watch_job(app, msg, {"id": "j1", "state": "queued", "title": "T"}))
+    assert any(e.startswith("📤 Uploading to Telegram") for e in msg.edits)
+    assert msg.edits[-1].startswith("✅ Sent")
+
+
+def test_link_that_is_too_big_leaves_the_done_status():
+    app = make_app(job_handler(["done"], size=5 * 1024 * 1024))
+    msg = FakeMessage()
+    run(bot.watch_job(app, msg, {"id": "j1", "state": "queued", "title": "T"}))
+    assert msg.edits[-1].startswith("✅ Done")
+
+
+def test_smart_dashes_from_phone_keyboards_still_work():
+    u = "https://youtu.be/x"
+    assert bot.parse_quick_args([u, "–quality", "720p"]) == (u, "720p")
+    assert bot.parse_quick_args([u, "—quality", "480"]) == (u, "480p")
+    assert bot.parse_quick_args([u, "–q", "highest"]) == (u, "highest")

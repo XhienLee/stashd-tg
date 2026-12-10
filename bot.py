@@ -56,6 +56,12 @@ def fmt_size(n: Any) -> str:
     return "?"
 
 
+def job_error(job: dict) -> str:
+    """Stashd reports a failure as job['error'] = {code, title, message, retryable}."""
+    err = job.get("error") or {}
+    return ". ".join(x for x in (err.get("title"), err.get("message")) if x) or err.get("code") or ""
+
+
 def fmt_job(job: dict) -> str:
     title = job.get("title") or job.get("url", "")
     state = job.get("state", "?")
@@ -69,7 +75,7 @@ def fmt_job(job: dict) -> str:
              "done": "✅ Done", "cancelled": "🚫 Cancelled", "expired": "⌛ Expired", "failed": "❌ Failed"}
     line = icons.get(state, state)
     if state == "failed":
-        detail = job.get("error_detail") or job.get("error_code") or ""
+        detail = job_error(job)
         line += f": {detail}" if detail else ""
     return f"{line}\n{title}"
 
@@ -114,14 +120,14 @@ def parse_quick_args(args: list[str]) -> tuple[str | None, str | None]:
     """'<url> [mp4] [--quality 720p|highest]' (a bare '720p' or 'm4a' also works) -> (url, quality or None)."""
     url = extract_url(" ".join(args))
     quality = None
-    it = iter(args)
+    it = iter(a if not a[:1] in "–—" else re.sub(r"^[–—]+(?=\w)", "--", a) for a in args if a)
     for tok in it:
         low = tok.lower()
         if "://" in tok or low == "mp4":
             continue
         if low in ("--quality", "-q"):
             nxt = next(it, None)
-            if nxt is None or nxt.startswith("-") or "://" in nxt:
+            if nxt is None or nxt.startswith(("-", "–", "—")) or "://" in nxt:
                 quality = "highest"
             else:
                 quality = normalize_quality(nxt) or quality
@@ -175,6 +181,11 @@ def _allowed(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> bool:
     return ok
 
 
+def _who(message: Any) -> Any:
+    """A private chat id is the user's id, so outcomes can be tied to the user without passing it around."""
+    return getattr(message, "chat_id", "?")
+
+
 def _put_pending(ctx: ContextTypes.DEFAULT_TYPE, **data: Any) -> str:
     pending: dict = ctx.application.bot_data.setdefault("pending", {})
     now = time.time()
@@ -216,9 +227,9 @@ def intro_text(cfg: Config) -> str:
     return (
         "<b>🎬 Stashd</b>\n<i>Your private video downloader</i>\n\n" + lead + "\n\n"
         "<b>Commands</b> (these download at once, no questions)\n"
-        "/video &lt;link&gt; [mp4] [--quality 720p|highest] – video, highest if no quality given\n"
-        "/audio &lt;link&gt; [mp3|m4a] – audio only\n"
-        "/formats &lt;link&gt; – show info and choose the format\n"
+        "/video <code>&lt;link&gt; [mp4] [--quality 720p|highest]</code>\nvideo, highest quality if you give none\n"
+        "/audio <code>&lt;link&gt; [mp3|m4a]</code> – audio only\n"
+        "/formats <code>&lt;link&gt;</code> – show info and choose the format\n"
         "/queue – active downloads\n"
         "/status – server status\n"
         "/help – show this message\n\n"
@@ -249,14 +260,29 @@ async def _show_menu(update: Update, ctx: ContextTypes.DEFAULT_TYPE, url: str) -
     try:
         probe = await _stashd(ctx).probe(url)
     except StashdError as e:
+        log.warning("user %s | link check failed: %s | %s", update.effective_user.id, e, url)
         await wait.edit_text(f"❌ {e}")
         return
     token = _put_pending(ctx, url=probe.get("canonical_url") or url, title=probe.get("title") or url,
                          user=update.effective_user.id, probe=probe)
-    text = (f"{probe.get('title') or url}\n"
+    title = (probe.get("title") or url)[:300]
+    text = (f"{title}\n"
             f"{probe.get('uploader') or probe.get('site') or ''} · {fmt_duration(probe.get('duration'))}\n\n"
             "Choose a format:")
-    await wait.edit_text(text, reply_markup=choice_keyboard(token, probe))
+    keyboard = choice_keyboard(token, probe)
+    thumb = probe.get("thumbnail")
+    if isinstance(thumb, str) and thumb.startswith("https://"):
+        try:
+            await update.message.reply_photo(photo=thumb, caption=text, reply_markup=keyboard)
+        except TelegramError as e:
+            log.info("thumbnail not sent (%s); using a text menu", e)
+        else:
+            try:
+                await wait.delete()
+            except TelegramError:
+                pass
+            return
+    await wait.edit_text(text, reply_markup=keyboard)
 
 
 async def _download_now(update: Update, ctx: ContextTypes.DEFAULT_TYPE, url: str, kind: str,
@@ -266,6 +292,7 @@ async def _download_now(update: Update, ctx: ContextTypes.DEFAULT_TYPE, url: str
     try:
         probe = await _stashd(ctx).probe(url)
     except StashdError as e:
+        log.warning("user %s | link check failed: %s | %s", update.effective_user.id, e, url)
         await wait.edit_text(f"❌ {e}")
         return
     default = cfg.default_video_quality if kind == "video" else cfg.default_audio_quality
@@ -319,9 +346,11 @@ async def _start_job(ctx: ContextTypes.DEFAULT_TYPE, message: Any, url: str, kin
     try:
         job = await _stashd(ctx).create_job(url, kind, quality)
     except StashdError as e:
-        await message.edit_text(f"❌ {e}")
+        log.warning("user %s | job rejected: %s | %s %s | %s", _who(message), e, kind, quality, url)
+        await _edit(message, f"❌ {e}")
         return False
-    await message.edit_text(fmt_job(job), reply_markup=job_keyboard(job["id"], job["state"]))
+    log.info("user %s | job queued %s: %s %s | %s", _who(message), job["id"][:8], kind, quality, url)
+    await _edit(message, fmt_job(job), job_keyboard(job["id"], job["state"]))
     start_watch(ctx.application, message, job)
     return True
 
@@ -365,7 +394,7 @@ async def on_retry(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         await q.answer(str(e), show_alert=True)
         return
     await q.answer("Retrying")
-    await q.edit_message_text(fmt_job(job), reply_markup=job_keyboard(job["id"], job["state"]))
+    await _edit(q.message, fmt_job(job), job_keyboard(job["id"], job["state"]))
     start_watch(ctx.application, q.message, job)
 
 
@@ -387,7 +416,7 @@ async def _status_text(ctx: ContextTypes.DEFAULT_TYPE) -> str:
     w, eng, sto = s.get("workers") or {}, s.get("engine") or {}, s.get("storage") or {}
     return (f"Stashd is up\nWorkers busy: {w.get('busy', '?')}/{w.get('total', '?')}\n"
             f"Engine: {eng.get('name', '?')} {eng.get('version', '')}\n"
-            f"Storage: {fmt_size(sto.get('used'))} used of {fmt_size(sto.get('total'))}")
+            f"Storage: {fmt_size(sto.get('used_bytes'))} used of {fmt_size(sto.get('total_bytes'))}")
 
 
 async def cmd_queue(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
@@ -416,9 +445,17 @@ def start_watch(app: Application, message: Any, job: dict) -> None:
     task.add_done_callback(tasks.discard)
 
 
+async def _edit(message: Any, text: str, markup: InlineKeyboardMarkup | None = None) -> None:
+    """A photo message (thumbnail card) keeps its text in the caption."""
+    if getattr(message, "photo", None):
+        await message.edit_caption(caption=text[:1000], reply_markup=markup)
+    else:
+        await message.edit_text(text, reply_markup=markup)
+
+
 async def _safe_edit(message: Any, text: str, markup: InlineKeyboardMarkup | None) -> None:
     try:
-        await message.edit_text(text, reply_markup=markup)
+        await _edit(message, text, markup)
     except BadRequest as e:
         if "not modified" not in str(e).lower():
             log.warning("edit failed: %s", e)
@@ -434,6 +471,7 @@ async def watch_job(app: Application, message: Any, job: dict) -> None:
     try:
         while job.get("state") not in TERMINAL:
             if time.monotonic() > deadline:
+                log.warning("user %s | job %s still running after %ss, no longer watching", _who(message), jid[:8], cfg.max_wait_seconds)
                 await _safe_edit(message, "⏱ Still running - check Stashd directly.", None)
                 return
             await asyncio.sleep(cfg.poll_seconds)
@@ -450,32 +488,63 @@ async def watch_job(app: Application, message: Any, job: dict) -> None:
                 shown, last_edit = text, time.monotonic()
         await _safe_edit(message, fmt_job(job), job_keyboard(jid, job["state"]))
         if job["state"] == "done":
+            log.info("user %s | job %s done: %s (%s)", _who(message), jid[:8], job.get("filename"), fmt_size(job.get("size_bytes")))
             await deliver(app, message, job)
+        else:
+            log.warning("user %s | job %s %s %s", _who(message), jid[:8], job["state"], job_error(job))
     except asyncio.CancelledError:
         raise
     except Exception:
-        log.exception("watcher for %s crashed", jid)
+        log.exception("user %s | watcher for job %s crashed", _who(message), jid[:8])
         await _safe_edit(message, "❌ Internal bot error - see the bot log.", None)
 
 
+async def _keep_action(message: Any, action: str) -> None:
+    """Telegram shows 'sending a video…' for 5 s per call, so repeat it while the upload runs."""
+    chat = getattr(message, "chat", None)
+    while chat is not None:
+        try:
+            await chat.send_action(action)
+        except TelegramError:
+            pass
+        await asyncio.sleep(4)
+
+
 async def deliver(app: Application, message: Any, job: dict) -> None:
+    title = job.get("title") or job.get("filename") or ""
+    final = fmt_job(job)
+    await _safe_edit(message, f"📤 Uploading to Telegram…\n{title}", None)
+    action = asyncio.create_task(_keep_action(message, "upload_video" if job.get("kind") != "audio" else "upload_voice"))
+    try:
+        if await _deliver(app, message, job):
+            final = f"✅ Sent\n{title}"
+    finally:
+        action.cancel()
+        await _safe_edit(message, final, None)
+
+
+async def _deliver(app: Application, message: Any, job: dict) -> bool:
     cfg: Config = app.bot_data["cfg"]
     st: Stashd = app.bot_data["stashd"]
     limit = cfg.upload_limit_mb * 1024 * 1024
     size = job.get("size_bytes") or 0
     name = job.get("filename") or "download"
+    who, jid = _who(message), job["id"][:8]
     if size and size > limit:
+        log.info("user %s | job %s too big for Telegram (%s), sent a link", who, jid, fmt_size(size))
         await _send_link(message, cfg, job, size)
-        return
+        return False
     try:
         path = await st.fetch_file(job["id"])
     except StashdError as e:
+        log.warning("user %s | job %s could not fetch file: %s", who, jid, e)
         await message.reply_text(f"❌ Could not fetch the file: {e}")
-        return
+        return False
     try:
         if path.stat().st_size > limit:
+            log.info("user %s | job %s too big for Telegram (%s), sent a link", who, jid, fmt_size(path.stat().st_size))
             await _send_link(message, cfg, job, path.stat().st_size)
-            return
+            return False
         with path.open("rb") as f:
             try:
                 if job.get("kind") == "audio":
@@ -485,13 +554,18 @@ async def deliver(app: Application, message: Any, job: dict) -> None:
             except BadRequest:
                 f.seek(0)
                 await message.reply_document(f, filename=name, **upload_timeouts(cfg))
+        log.info("user %s | job %s uploaded to Telegram: %s", who, jid, name)
+        return True
     except TimedOut:
+        log.warning("user %s | job %s upload to Telegram timed out", who, jid)
         await message.reply_text("❌ Uploading to Telegram timed out (slow upload or file too big). "
                                  "Open Stashd to download it" + (f":\n{cfg.public_url}/api/v1/jobs/{job['id']}/file" if cfg.public_url else "."))
     except TelegramError as e:
+        log.warning("user %s | job %s Telegram refused the upload: %s", who, jid, e)
         await message.reply_text(f"❌ Telegram refused the upload: {e}")
     finally:
         shutil.rmtree(path.parent, ignore_errors=True)
+    return False
 
 
 async def _send_link(message: Any, cfg: Config, job: dict, size: int) -> None:
