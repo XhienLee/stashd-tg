@@ -11,7 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import bot  # noqa: E402
 from config import Config  # noqa: E402
-from stashd_client import Stashd, StashdError, qualities  # noqa: E402
+from tg_client import Stashd, StashdError, qualities  # noqa: E402
 
 
 def run(coro):

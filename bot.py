@@ -23,7 +23,7 @@ from telegram.ext import (Application, ApplicationBuilder, CallbackQueryHandler,
                           ContextTypes, MessageHandler, filters)
 
 from config import Config
-from stashd_client import TERMINAL, Stashd, StashdError, qualities
+from tg_client import TERMINAL, Stashd, StashdError, qualities
 
 log = logging.getLogger("stashd-tg")
 
