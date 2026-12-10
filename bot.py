@@ -12,7 +12,7 @@ import shutil
 import time
 from typing import Any
 
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto, MenuButtonCommands, Update
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, InputMediaAudio, InputMediaPhoto, InputMediaVideo, MenuButtonCommands, Update
 from telegram.error import BadRequest, TelegramError, TimedOut
 from telegram.ext import (Application, ApplicationBuilder, CallbackQueryHandler, CommandHandler,
                           ContextTypes, MessageHandler, TypeHandler, filters)
@@ -558,6 +558,8 @@ async def deliver(app: Application, message: Any, job: dict) -> None:
         final = {"sent": f"{header}\n{title}", "link": f"🔗 {label} ready, link below\n{title}"}.get(result, final)
     finally:
         action.cancel()
+    if result == "replaced":
+        return
     if result == "sent" and await _try_delete(message):
         return
     await _safe_edit(message, final, None)
@@ -603,9 +605,17 @@ async def _deliver(app: Application, message: Any, job: dict) -> str:
         origin = getattr(getattr(message, "reply_to_message", None), "message_id", None)
         if origin:
             opts["reply_to_message_id"] = origin
+        replaced = False
         with path.open("rb") as f:
             try:
-                if job.get("kind") == "audio":
+                if getattr(message, "photo", None):
+                    # the thumbnail card turns into the video itself
+                    media = (InputMediaAudio(f, caption=caption, title=job.get("title"), filename=name)
+                             if job.get("kind") == "audio"
+                             else InputMediaVideo(f, caption=caption, supports_streaming=True, filename=name))
+                    await message.edit_media(media, reply_markup=None, **upload_timeouts(cfg))
+                    replaced = True
+                elif job.get("kind") == "audio":
                     await message.reply_audio(f, filename=name, title=job.get("title"), **opts)
                 else:
                     await message.reply_video(f, filename=name, supports_streaming=True, **opts)
@@ -615,7 +625,7 @@ async def _deliver(app: Application, message: Any, job: dict) -> str:
         up_s = time.monotonic() - t1
         log.info("user %s | job %s uploaded to Telegram: %s (%s) | fetched from Stashd in %.1fs, uploaded in %.1fs (%.1f Mbit/s)",
                  who, jid, name, fmt_size(file_size), fetch_s, up_s, file_size * 8 / 1e6 / max(up_s, 0.001))
-        return "sent"
+        return "replaced" if replaced else "sent"
     except TimedOut:
         log.warning("user %s | job %s upload to Telegram timed out", who, jid)
         await message.reply_text("❌ Uploading to Telegram timed out (slow upload or file too big). "

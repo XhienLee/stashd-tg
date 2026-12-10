@@ -723,3 +723,19 @@ def test_queue_shows_thumbnails_and_lists_jobs_without_one_as_text():
     run(bot._reply_queue(m, ctx))
     assert len(m.group) == 2 and "A" in m.group[0].caption
     assert len(m.replies) == 1 and "C" in m.replies[0]
+
+
+def test_thumbnail_card_is_replaced_by_the_video():
+    class Card(FakeMessage):
+        photo = [1]
+
+        async def edit_caption(self, caption=None, reply_markup=None):
+            self.edits.append(caption)
+
+        async def edit_media(self, media, **kw):
+            self.media, self.kw = media, kw
+
+    card = Card()
+    run(bot.watch_job(make_app(job_handler(["done"])), card, {"id": "j1", "state": "queued", "title": "T"}))
+    assert card.media.caption == "🎬 VIDEO\nT"
+    assert not card.docs and not getattr(card, "deleted", False)
