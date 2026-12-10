@@ -9,6 +9,9 @@
       - stashd-tg-state:/data         # a named volume keeps the right owner; also add the two lines below at the top level
     depends_on: [stashd]
     restart: unless-stopped
+    # The bot already runs as an unprivileged user and needs no special rights, so take them all away (same as Stashd).
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
 
 # At the top level of the same docker-compose.yml:
 # volumes:
