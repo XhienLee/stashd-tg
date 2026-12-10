@@ -130,7 +130,8 @@ def _stashd(ctx: ContextTypes.DEFAULT_TYPE) -> Stashd:
 
 def _allowed(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> bool:
     user = update.effective_user
-    ok = bool(user and user.id in _cfg(ctx).allowed_users)
+    cfg = _cfg(ctx)
+    ok = bool(user and (cfg.open_access or user.id in cfg.allowed_users))
     if not ok:
         log.warning("ignored update from unauthorised user %s", user.id if user else None)
     return ok
@@ -462,6 +463,8 @@ def main() -> None:
     logging.basicConfig(format="%(asctime)s %(levelname)s %(name)s: %(message)s", level=logging.INFO)
     logging.getLogger("httpx").setLevel(logging.WARNING)  # the token is in Telegram request URLs
     cfg = Config.from_env()
+    if cfg.open_access:
+        log.warning("ALLOWED_USERS=* : ANYONE who finds this bot can queue downloads on your Stashd server")
     build_app(cfg).run_polling(allowed_updates=["message", "callback_query"], drop_pending_updates=True)
 
 

@@ -29,6 +29,7 @@ Send a link, pick a format, get the file. Long polling: no public URL, no open p
 
 ## Behaviour and limits
 - Only ids in `ALLOWED_USERS` are served; everyone else is ignored. The bot refuses to start with an empty list.
+- `ALLOWED_USERS=*` lets anyone use the bot. Then strangers can queue downloads on your Stashd server (your IP, disk and bandwidth), and `/queue` and `/status` show the shared queue and server state to everyone. A warning is logged at startup.
 - Files up to `UPLOAD_LIMIT_MB` (50) are uploaded to the chat. Bigger files get a link built from `STASHD_PUBLIC_URL`
   (needs Stashd reachable from your phone, e.g. via Tailscale; Stashd will ask for its password).
 - Every file passes through Telegram's servers when uploaded.

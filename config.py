@@ -29,13 +29,17 @@ def load_dotenv(path: Path | None = DOTENV) -> None:
 
 
 def _int_set(raw: str) -> frozenset[int]:
-    return frozenset(int(x) for x in raw.replace(" ", "").split(",") if x)
+    try:
+        return frozenset(int(x) for x in raw.replace(" ", "").split(",") if x)
+    except ValueError:
+        raise SystemExit("ALLOWED_USERS must be numeric Telegram ids separated by commas, or * for everyone") from None
 
 
 @dataclass(frozen=True)
 class Config:
     bot_token: str
     allowed_users: frozenset[int]
+    open_access: bool = False
     stashd_url: str = "http://localhost:8000"
     stashd_password: str = ""
     public_url: str = ""
@@ -52,14 +56,17 @@ class Config:
     def from_env(cls, dotenv: Path | None = DOTENV) -> "Config":
         load_dotenv(dotenv)
         token = os.environ.get("BOT_TOKEN", "").strip()
-        users = _int_set(os.environ.get("ALLOWED_USERS", ""))
+        raw_users = os.environ.get("ALLOWED_USERS", "").strip()
+        open_access = raw_users == "*"
+        users = frozenset() if open_access else _int_set(raw_users)
         if not token:
             raise SystemExit("BOT_TOKEN is not set: put it in .env or the environment")
-        if not users:
-            raise SystemExit("ALLOWED_USERS is empty: set your Telegram user id in .env (ask @userinfobot)")
+        if not users and not open_access:
+            raise SystemExit("ALLOWED_USERS is empty: set your Telegram user id in .env (ask @userinfobot), or * to allow everyone")
         return cls(
             bot_token=token,
             allowed_users=users,
+            open_access=open_access,
             stashd_url=os.environ.get("STASHD_URL", "http://localhost:8000").rstrip("/"),
             stashd_password=os.environ.get("STASHD_PASSWORD", ""),
             public_url=os.environ.get("STASHD_PUBLIC_URL", "").rstrip("/"),

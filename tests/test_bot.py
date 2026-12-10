@@ -351,3 +351,21 @@ def test_dotenv_fills_unset_values_only(tmp_path, monkeypatch):
     c = Config.from_env(dotenv=f)
     assert (c.bot_token, c.allowed_users, c.stashd_password) == ("abc:def", frozenset({5, 6}), "")
     assert c.upload_limit_mb == 9
+
+
+def test_star_allows_everyone_and_bad_values_fail_cleanly(monkeypatch):
+    monkeypatch.setenv("BOT_TOKEN", "t")
+    monkeypatch.setenv("ALLOWED_USERS", "*")
+    c = Config.from_env(dotenv=None)
+    assert c.open_access and not c.allowed_users
+
+    async def go(config, uid):
+        ctx = SimpleNamespace(application=SimpleNamespace(bot_data={"cfg": config}))
+        return bot._allowed(SimpleNamespace(effective_user=SimpleNamespace(id=uid)), ctx)
+
+    assert run(go(c, 424242)) is True
+    assert run(go(cfg(), 424242)) is False
+    monkeypatch.setenv("ALLOWED_USERS", "12, abc")
+    with pytest.raises(SystemExit) as ei:
+        Config.from_env(dotenv=None)
+    assert "numeric" in str(ei.value)
