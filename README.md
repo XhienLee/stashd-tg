@@ -1,3 +1,5 @@
+<p align="center"><img src="assets/logo.svg" alt="Stashd" width="320"></p>
+
 # stashd-tg
 
 Private Telegram bot for a self-hosted [Stashd](https://github.com/XhienLee/video-downloader-server).
