@@ -122,6 +122,7 @@ class FakeMessage:
         self.replies.append(text)
 
     async def reply_document(self, f, filename=None, **kw):
+        self.kw = kw
         self.docs.append((filename, f.read()))
 
     async def reply_audio(self, f, filename=None, **kw):
@@ -317,7 +318,7 @@ def _send(fn, text, args=None, created=None, user=1, **cfgkw):
 
 
 def test_plain_link_downloads_immediately_as_video():
-    out, created = _send(bot.on_link, "get this https://youtu.be/x please")
+    out, created = _send(bot.on_link, "get this https://youtu.be/x please", auto_download=True)
     assert created == [{"url": "https://c/x", "kind": "video", "quality": "1080p"}]
     assert out.started == ["j9"]
 
@@ -389,3 +390,179 @@ def test_main_sets_an_event_loop_before_polling(monkeypatch):
     t.start()
     t.join()
     assert "error" not in seen and "loop" in seen
+
+
+def test_every_update_is_logged_with_user_and_command(caplog):
+    caplog.set_level("INFO", logger="stashd-tg")
+
+    def update(text=None, data=None, uid=7, username="sam"):
+        user = SimpleNamespace(id=uid, full_name="Sam Lee", username=username)
+        return SimpleNamespace(effective_user=user,
+                               callback_query=SimpleNamespace(data=data) if data else None,
+                               message=SimpleNamespace(text=text) if text else None)
+
+    ctx = SimpleNamespace(application=SimpleNamespace(bot_data={"cfg": cfg()}))
+    run(bot.log_update(update("/start"), ctx))
+    run(bot.log_update(update("https://youtu.be/x", uid=1, username=None), ctx))
+    run(bot.log_update(update(data="c:abc"), ctx))
+    lines = [r.getMessage() for r in caplog.records]
+    assert lines[0] == "user 7 Sam Lee @sam | command: /start | allowed=NO"
+    assert lines[1] == "user 1 Sam Lee | text: https://youtu.be/x | allowed=yes"
+    assert lines[2] == "user 7 Sam Lee @sam | button: c:abc | allowed=NO"
+
+
+def test_start_command_is_routed_to_the_start_handler():
+    import datetime
+    from telegram import Bot, Chat, Message, MessageEntity, Update, User
+    from telegram.ext import CommandHandler
+
+    b = Bot("123:fake")
+    b._bot_user = User(99, "StashdBot", True, username="stashd_bot")
+    msg = Message(1, datetime.datetime.now(), Chat(1, "private"), from_user=User(1, "x", False), text="/start",
+                  entities=[MessageEntity(MessageEntity.BOT_COMMAND, 0, 6)])
+    msg.set_bot(b)
+    assert CommandHandler(["start", "help"], bot.cmd_start).check_update(Update(1, message=msg))
+
+
+def test_upload_uses_long_timeouts_and_timeout_falls_back_to_a_link():
+    from telegram.error import TimedOut
+    app = make_app(job_handler(["done"]), upload_timeout=321)
+    msg = FakeMessage()
+    run(bot.watch_job(app, msg, {"id": "j1", "state": "queued", "title": "T"}))
+    assert msg.kw["write_timeout"] == 321 and msg.kw["read_timeout"] == 321
+
+    class Slow(FakeMessage):
+        async def reply_document(self, f, filename=None, **kw):
+            raise TimedOut("Timed out")
+
+    slow = Slow()
+    run(bot.watch_job(make_app(job_handler(["done"])), slow, {"id": "j1", "state": "queued", "title": "T"}))
+    assert "timed out" in slow.replies[0].lower() and "https://s.example/api/v1/jobs/j1/file" in slow.replies[0]
+
+
+def test_start_shows_intro_with_commands_and_menu_buttons():
+    async def go(uid):
+        out = {}
+
+        async def reply(text, **kw):
+            out["text"], out["kw"] = text, kw
+        ctx = SimpleNamespace(application=SimpleNamespace(bot_data={"cfg": cfg()}))
+        await bot.cmd_start(SimpleNamespace(effective_user=SimpleNamespace(id=uid),
+                                            message=SimpleNamespace(reply_text=reply)), ctx)
+        return out
+
+    out = run(go(1))
+    for cmd in ("/video", "/audio", "/formats", "/queue", "/status", "/help"):
+        assert cmd in out["text"]
+    assert out["kw"]["parse_mode"] == "HTML" and "&lt;link&gt;" in out["text"]
+    buttons = [b.callback_data for row in out["kw"]["reply_markup"].inline_keyboard for b in row]
+    assert buttons == ["m:queue", "m:status"]
+    assert run(go(999)) == {}
+
+
+def test_menu_buttons_reply_with_queue_and_status():
+    def handler(req):
+        if req.url.path.endswith("/jobs"):
+            return httpx.Response(200, json=[{"id": "a", "state": "downloading", "title": "Vid", "percent": 10}])
+        return httpx.Response(200, json={"workers": {"busy": 1, "total": 3}, "engine": {"name": "yt-dlp", "version": "1"},
+                                         "storage": {"used": 1024, "total": 2048}})
+
+    async def go(data):
+        replies = []
+
+        async def reply(t, **kw):
+            replies.append(t)
+
+        async def answer(*a, **k):
+            pass
+        q = SimpleNamespace(data=data, answer=answer, message=SimpleNamespace(reply_text=reply))
+        ctx = SimpleNamespace(application=SimpleNamespace(bot_data={"cfg": cfg(), "stashd": client(handler)}))
+        await bot.on_menu(SimpleNamespace(callback_query=q, effective_user=SimpleNamespace(id=1)), ctx)
+        return replies
+
+    assert "Vid" in run(go("m:queue"))[0]
+    assert "Workers busy: 1/3" in run(go("m:status"))[0]
+
+
+def test_post_init_switches_menu_button_to_command_list():
+    from telegram import MenuButtonCommands
+
+    calls = []
+
+    class FakeBot:
+        async def get_me(self):
+            return SimpleNamespace(username="b")
+
+        def __getattr__(self, name):
+            async def rec(*a, **k):
+                calls.append((name, k))
+            return rec
+
+    run(bot.post_init(SimpleNamespace(bot=FakeBot())))
+    menu = [k for n, k in calls if n == "set_chat_menu_button"]
+    assert menu and isinstance(menu[0]["menu_button"], MenuButtonCommands)
+    assert any(n == "set_my_commands" for n, _ in calls)
+
+
+def test_plain_link_shows_info_and_menu_by_default():
+    out, created = _send(bot.on_link, "https://youtu.be/x")
+    assert not created and out.started == []
+    assert out.edits[-1].endswith("Choose a format:")
+    datas = [b.callback_data for row in out.markups[-1].inline_keyboard for b in row]
+    assert "q:%s:video:highest" % datas[0].split(":")[1] in datas
+
+
+def test_parse_quality_flags():
+    u = "https://youtu.be/x"
+    p = bot.parse_quick_args
+    assert p([u]) == (u, None)
+    assert p([u, "mp4"]) == (u, None)
+    assert p([u, "mp4", "--quality", "720p"]) == (u, "720p")
+    assert p([u, "--quality", "720"]) == (u, "720p")
+    assert p([u, "--quality=480p"]) == (u, "480p")
+    assert p(["-q", "highest", u]) == (u, "highest")
+    assert p([u, "--quality"]) == (u, "highest")
+    assert p([u, "-q", "BEST"]) == (u, "highest")
+    assert p([u, "m4a"]) == (u, "m4a")
+    assert p([u, "2024"]) == (u, None)
+
+
+def test_default_is_the_highest_quality_offered():
+    probe = {"video_qualities": ["480p", "1080p", "720p"], "audio_qualities": ["mp3", "m4a"]}
+    assert bot.pick_quality(probe, "video", "highest") == "1080p"
+    assert bot.pick_quality({}, "video", "highest") == "1080p"
+    assert bot.pick_quality(probe, "audio", "highest") == "mp3"
+    out, created = _send(bot.cmd_quick, "/video", ["https://youtu.be/x", "mp4"])
+    assert created == [{"url": "https://c/x", "kind": "video", "quality": "1080p"}]
+    out, created = _send(bot.cmd_quick, "/video", ["https://youtu.be/x", "--quality", "720p"])
+    assert created[0]["quality"] == "720p"
+
+
+def test_highest_button_resolves_to_the_best_quality():
+    async def go():
+        created = []
+
+        def handler(req):
+            created.append(__import__("json").loads(req.content))
+            return httpx.Response(201, json={"id": "j9", "state": "queued", "title": "T"})
+
+        pending = {"tok": {"url": "https://c/x", "user": 1, "ts": 1e18,
+                           "probe": {"video_qualities": ["720p", "1080p"]}}}
+        app = SimpleNamespace(bot_data={"cfg": cfg(), "stashd": client(handler), "pending": pending})
+        edits = []
+
+        async def edit(t, reply_markup=None):
+            edits.append(t)
+
+        async def answer(*a, **k):
+            pass
+        q = SimpleNamespace(data="q:tok:video:highest", answer=answer,
+                            message=SimpleNamespace(edit_text=edit))
+        orig, bot.start_watch = bot.start_watch, lambda *a: None
+        try:
+            await bot.on_choice(SimpleNamespace(callback_query=q, effective_user=SimpleNamespace(id=1)),
+                                SimpleNamespace(application=app))
+        finally:
+            bot.start_watch = orig
+        return created
+    assert run(go()) == [{"url": "https://c/x", "kind": "video", "quality": "1080p"}]

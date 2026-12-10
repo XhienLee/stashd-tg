@@ -12,10 +12,10 @@ import shutil
 import time
 from typing import Any
 
-from telegram import (InlineKeyboardButton, InlineKeyboardMarkup, Update)
-from telegram.error import BadRequest, TelegramError
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, MenuButtonCommands, Update
+from telegram.error import BadRequest, TelegramError, TimedOut
 from telegram.ext import (Application, ApplicationBuilder, CallbackQueryHandler, CommandHandler,
-                          ContextTypes, MessageHandler, filters)
+                          ContextTypes, MessageHandler, TypeHandler, filters)
 
 from config import Config
 from tg_client import TERMINAL, Stashd, StashdError, qualities
@@ -25,7 +25,6 @@ log = logging.getLogger("stashd-tg")
 URL_RE = re.compile(r"https?://[^\s<>\"']+", re.I)
 DEFAULT_VIDEO = ["1080p", "720p", "480p"]
 DEFAULT_AUDIO = ["mp3", "m4a"]
-QUALITY_RE = re.compile(r"^(?:\d{3,4}p|mp3|m4a)$", re.I)
 PENDING_TTL = 3600
 
 
@@ -75,24 +74,61 @@ def fmt_job(job: dict) -> str:
     return f"{line}\n{title}"
 
 
+BEST_WORDS = {"best", "highest", "default", "max", "high"}
+KNOWN_HEIGHTS = {144, 240, 360, 480, 720, 1080, 1440, 2160, 4320}
+
+
+def normalize_quality(token: str) -> str | None:
+    low = token.strip().lower()
+    if low in BEST_WORDS:
+        return "highest"
+    if low in ("mp3", "m4a"):
+        return low
+    m = re.fullmatch(r"(\d{3,4})(p?)", low)
+    if m and (m.group(2) or int(m.group(1)) in KNOWN_HEIGHTS):
+        return f"{m.group(1)}p"
+    return None
+
+
+def _height(q: str) -> int:
+    m = re.match(r"\d+", q)
+    return int(m.group()) if m else 0
+
+
 def pick_quality(probe: dict, kind: str, wanted: str) -> str:
+    """Resolve `wanted` ('highest' or a quality) against what Stashd offers for this link."""
     quals = qualities(probe, kind)
+    if wanted == "highest":
+        if kind == "video":
+            return max(quals, key=_height) if quals else "1080p"
+        return quals[0] if quals else "mp3"
     if not quals or wanted in quals:
         return wanted
     if kind == "video":
-        def height(q: str) -> int:
-            m = re.match(r"(\d+)", q)
-            return int(m.group(1)) if m else 0
-        want = height(wanted)
-        below = sorted((q for q in quals if 0 < height(q) <= want), key=height, reverse=True)
+        below = sorted((q for q in quals if 0 < _height(q) <= _height(wanted)), key=_height, reverse=True)
         return below[0] if below else quals[0]
     return quals[0]
 
 
 def parse_quick_args(args: list[str]) -> tuple[str | None, str | None]:
-    """'/video 720p <url>' or '/video <url> 720p' -> (url, quality or None)."""
+    """'<url> [mp4] [--quality 720p|highest]' (a bare '720p' or 'm4a' also works) -> (url, quality or None)."""
     url = extract_url(" ".join(args))
-    quality = next((a.lower() for a in args if QUALITY_RE.match(a)), None)
+    quality = None
+    it = iter(args)
+    for tok in it:
+        low = tok.lower()
+        if "://" in tok or low == "mp4":
+            continue
+        if low in ("--quality", "-q"):
+            nxt = next(it, None)
+            if nxt is None or nxt.startswith("-") or "://" in nxt:
+                quality = "highest"
+            else:
+                quality = normalize_quality(nxt) or quality
+        elif low.startswith("--quality="):
+            quality = normalize_quality(low.split("=", 1)[1]) or quality
+        else:
+            quality = normalize_quality(low) or quality
     return url, quality
 
 
@@ -101,6 +137,8 @@ def choice_keyboard(token: str, probe: dict) -> InlineKeyboardMarkup:
     for kind, fallback in (("video", DEFAULT_VIDEO), ("audio", DEFAULT_AUDIO)):
         quals = qualities(probe, kind) or fallback
         row = []
+        if kind == "video":
+            rows.append([InlineKeyboardButton("⭐ Highest", callback_data=f"q:{token}:video:highest")])
         for q in quals[:6]:
             data = f"q:{token}:{kind}:{q}"
             if len(data.encode()) > 64:  # Telegram callback_data limit
@@ -148,15 +186,51 @@ def _put_pending(ctx: ContextTypes.DEFAULT_TYPE, **data: Any) -> str:
 
 
 
+async def log_update(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    """Log who did what for every incoming update, including people the allowlist rejects."""
+    user = update.effective_user
+    if not user:
+        return
+    who = f"{user.id} {user.full_name}" + (f" @{user.username}" if user.username else "")
+    if update.callback_query:
+        kind, what = "button", update.callback_query.data or ""
+    elif update.message and update.message.text:
+        text = update.message.text
+        kind, what = ("command" if text.startswith("/") else "text"), text[:200]
+    else:
+        return
+    cfg = _cfg(ctx)
+    allowed = "yes" if cfg.open_access or user.id in cfg.allowed_users else "NO"
+    log.info("user %s | %s: %s | allowed=%s", who, kind, what, allowed)
+
+
+def upload_timeouts(cfg: Config) -> dict:
+    """python-telegram-bot's default 5 s is far too short for uploading a video."""
+    t = cfg.upload_timeout
+    return {"read_timeout": t, "write_timeout": t, "connect_timeout": 30}
+
+
+def intro_text(cfg: Config) -> str:
+    lead = ("📥 <b>Paste a link</b> and I download it at the highest quality." if cfg.auto_download
+            else "📥 <b>Paste a link</b> and I show its info, then you choose the format.")
+    return (
+        "<b>🎬 Stashd</b>\n<i>Your private video downloader</i>\n\n" + lead + "\n\n"
+        "<b>Commands</b> (these download at once, no questions)\n"
+        "/video &lt;link&gt; [mp4] [--quality 720p|highest] – video, highest if no quality given\n"
+        "/audio &lt;link&gt; [mp3|m4a] – audio only\n"
+        "/formats &lt;link&gt; – show info and choose the format\n"
+        "/queue – active downloads\n"
+        "/status – server status\n"
+        "/help – show this message\n\n"
+        "<i>The Menu button next to the message box lists these too.</i>")
+
+
 async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     if not _allowed(update, ctx):
         return
-    await update.message.reply_text(
-        "Send me a link and I'll download it with Stashd.\n\n"
-        "/video <link> [720p] – video at a quality you choose\n"
-        "/audio <link> [m4a] – audio only\n"
-        "/formats <link> – pick the format with buttons\n"
-        "/queue – active downloads\n/status – server status\n/help – this message")
+    buttons = InlineKeyboardMarkup([[InlineKeyboardButton("📋 Queue", callback_data="m:queue"),
+                                     InlineKeyboardButton("📊 Status", callback_data="m:status")]])
+    await update.message.reply_text(intro_text(_cfg(ctx)), parse_mode="HTML", reply_markup=buttons)
 
 
 async def _cooldown_ok(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> bool:
@@ -178,7 +252,7 @@ async def _show_menu(update: Update, ctx: ContextTypes.DEFAULT_TYPE, url: str) -
         await wait.edit_text(f"❌ {e}")
         return
     token = _put_pending(ctx, url=probe.get("canonical_url") or url, title=probe.get("title") or url,
-                         user=update.effective_user.id)
+                         user=update.effective_user.id, probe=probe)
     text = (f"{probe.get('title') or url}\n"
             f"{probe.get('uploader') or probe.get('site') or ''} · {fmt_duration(probe.get('duration'))}\n\n"
             "Choose a format:")
@@ -236,6 +310,7 @@ async def on_choice(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         await q.answer("This menu expired - send the link again.", show_alert=True)
         return
     await q.answer("Queued")
+    quality = pick_quality(item["probe"], kind, quality)
     if await _start_job(ctx, q.message, item["url"], kind, quality):
         ctx.application.bot_data["pending"].pop(token, None)
 
@@ -257,7 +332,7 @@ async def cmd_quick(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     kind = "audio" if update.message.text.lstrip("/").lower().startswith("audio") else "video"
     url, wanted = parse_quick_args(list(ctx.args or []))
     if not url:
-        hint = "[720p]" if kind == "video" else "[m4a]"
+        hint = "[mp4] [--quality 720p|highest]" if kind == "video" else "[mp3|m4a]"
         await update.message.reply_text(f"Usage: /{kind} <link> {hint}")
         return
     if await _cooldown_ok(update, ctx):
@@ -294,34 +369,44 @@ async def on_retry(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     start_watch(ctx.application, q.message, job)
 
 
-async def cmd_queue(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
-    if not _allowed(update, ctx):
-        return
+async def _queue_text(ctx: ContextTypes.DEFAULT_TYPE) -> str:
     try:
         jobs = [j for j in await _stashd(ctx).jobs() if j.get("state") not in TERMINAL]
     except StashdError as e:
-        await update.message.reply_text(f"❌ {e}")
-        return
+        return f"❌ {e}"
     if not jobs:
-        await update.message.reply_text("Nothing is downloading.")
-        return
-    await update.message.reply_text("\n\n".join(fmt_job(j) for j in jobs[:10]))
+        return "Nothing is downloading."
+    return "\n\n".join(fmt_job(j) for j in jobs[:10])
 
 
-async def cmd_status(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
-    if not _allowed(update, ctx):
-        return
+async def _status_text(ctx: ContextTypes.DEFAULT_TYPE) -> str:
     try:
         s = await _stashd(ctx).system()
     except StashdError as e:
-        await update.message.reply_text(f"❌ {e}")
-        return
+        return f"❌ {e}"
     w, eng, sto = s.get("workers") or {}, s.get("engine") or {}, s.get("storage") or {}
-    await update.message.reply_text(
-        f"Stashd is up\nWorkers busy: {w.get('busy', '?')}/{w.get('total', '?')}\n"
-        f"Engine: {eng.get('name', '?')} {eng.get('version', '')}\n"
-        f"Storage: {fmt_size(sto.get('used'))} used of {fmt_size(sto.get('total'))}")
+    return (f"Stashd is up\nWorkers busy: {w.get('busy', '?')}/{w.get('total', '?')}\n"
+            f"Engine: {eng.get('name', '?')} {eng.get('version', '')}\n"
+            f"Storage: {fmt_size(sto.get('used'))} used of {fmt_size(sto.get('total'))}")
 
+
+async def cmd_queue(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    if _allowed(update, ctx):
+        await update.message.reply_text(await _queue_text(ctx))
+
+
+async def cmd_status(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    if _allowed(update, ctx):
+        await update.message.reply_text(await _status_text(ctx))
+
+
+async def on_menu(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    q = update.callback_query
+    await q.answer()
+    if not _allowed(update, ctx):
+        return
+    text = await (_queue_text(ctx) if q.data == "m:queue" else _status_text(ctx))
+    await q.message.reply_text(text)
 
 
 def start_watch(app: Application, message: Any, job: dict) -> None:
@@ -394,12 +479,15 @@ async def deliver(app: Application, message: Any, job: dict) -> None:
         with path.open("rb") as f:
             try:
                 if job.get("kind") == "audio":
-                    await message.reply_audio(f, filename=name, title=job.get("title"))
+                    await message.reply_audio(f, filename=name, title=job.get("title"), **upload_timeouts(cfg))
                 else:
-                    await message.reply_document(f, filename=name)
+                    await message.reply_document(f, filename=name, **upload_timeouts(cfg))
             except BadRequest:
                 f.seek(0)
-                await message.reply_document(f, filename=name)
+                await message.reply_document(f, filename=name, **upload_timeouts(cfg))
+    except TimedOut:
+        await message.reply_text("❌ Uploading to Telegram timed out (slow upload or file too big). "
+                                 "Open Stashd to download it" + (f":\n{cfg.public_url}/api/v1/jobs/{job['id']}/file" if cfg.public_url else "."))
     except TelegramError as e:
         await message.reply_text(f"❌ Telegram refused the upload: {e}")
     finally:
@@ -422,15 +510,18 @@ async def on_error(update: object, ctx: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def post_init(app: Application) -> None:
+    me = await app.bot.get_me()
+    log.info("Bot is running as @%s - message it on Telegram now", me.username)
     try:
+        await app.bot.set_chat_menu_button(menu_button=MenuButtonCommands())
         await app.bot.set_my_short_description("Private downloader for my Stashd server")
         await app.bot.set_my_description(
             "Send a link and I'll download it with Stashd.\n\n"
             "Video: just paste the link\nAudio: /audio <link>\nPick a format: /formats <link>")
     except TelegramError as e:
-        log.warning("could not set bot description: %s", e)
-    await app.bot.set_my_commands([("video", "Download video: /video <link> [720p]"),
-                                   ("audio", "Download audio: /audio <link> [m4a]"),
+        log.warning("could not set bot profile/menu: %s", e)
+    await app.bot.set_my_commands([("video", "Download video: /video <link> [--quality 720p]"),
+                                   ("audio", "Download audio: /audio <link> [mp3|m4a]"),
                                    ("formats", "Pick a format: /formats <link>"),
                                    ("queue", "Active downloads"), ("status", "Server status"), ("help", "Help")])
 
@@ -446,6 +537,7 @@ def build_app(cfg: Config, stashd: Stashd | None = None) -> Application:
            .post_init(post_init).post_shutdown(post_shutdown).build())
     app.bot_data["cfg"] = cfg
     app.bot_data["stashd"] = stashd or Stashd(cfg.stashd_url, cfg.stashd_password)
+    app.add_handler(TypeHandler(Update, log_update), group=-1)
     app.add_handler(CommandHandler(["start", "help"], cmd_start))
     app.add_handler(CommandHandler(["video", "audio"], cmd_quick))
     app.add_handler(CommandHandler("formats", cmd_formats))
@@ -454,6 +546,7 @@ def build_app(cfg: Config, stashd: Stashd | None = None) -> Application:
     app.add_handler(CallbackQueryHandler(on_choice, pattern=r"^q:"))
     app.add_handler(CallbackQueryHandler(on_cancel, pattern=r"^c:"))
     app.add_handler(CallbackQueryHandler(on_retry, pattern=r"^r:"))
+    app.add_handler(CallbackQueryHandler(on_menu, pattern=r"^m:"))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_link))
     app.add_error_handler(on_error)
     return app

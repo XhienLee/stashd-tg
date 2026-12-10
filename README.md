@@ -15,17 +15,22 @@ Send a link, pick a format, get the file. Long polling: no public URL, no open p
    or with Docker, add `docker-compose.snippet.yml` to Stashd's compose file and run `docker compose up -d`.
 
 ## Commands
-**Send a link and the bot downloads it at once** (video at `DEFAULT_VIDEO_QUALITY`). Set `AUTO_DOWNLOAD=0` to get format buttons instead. Commands always work too:
+**Send a link:** the bot shows the video's info (title, uploader, length) and format buttons, so you choose what to download. Set `AUTO_DOWNLOAD=1` to download plain links at once instead.
+
+**Commands download at once, without asking:**
 
 | Command | What it does |
 |---|---|
-| `/video <link>` | Downloads video at once at `DEFAULT_VIDEO_QUALITY` (default `1080p`) |
-| `/video <link> 720p` | Same, at a quality you name (`1080p`, `720p`, `480p`). If Stashd doesn't offer it, the closest lower one is used |
-| `/audio <link>` | Downloads audio at once as `DEFAULT_AUDIO_QUALITY` (default `mp3`) |
-| `/audio <link> m4a` | Same, as `m4a` |
-| `/formats <link>` | Shows format buttons instead of downloading at once |
+| `/video <link>` | Video at the highest quality available (`DEFAULT_VIDEO_QUALITY=highest`) |
+| `/video <link> mp4 --quality 720p` | Video at a quality you name (`1080p`, `720p`, `480p`). `mp4` is optional (output is always MP4). If Stashd doesn't offer that quality, the closest lower one is used |
+| `/video <link> --quality highest` | Same as leaving the quality out. `best` and `default` also mean highest |
+| `/audio <link> [mp3\|m4a]` | Audio only (`mp3` unless you say `m4a`) |
+| `/formats <link>` | Info and format buttons (same as sending the link when `AUTO_DOWNLOAD=0`) |
+| `/start`, `/help` | Intro with the command list and Queue / Status buttons |
 | `/queue` | Active downloads |
 | `/status` | Workers, engine, disk |
+
+The bot also switches Telegram's menu button (left of the message box) to the command list.
 
 ## Behaviour and limits
 - Only ids in `ALLOWED_USERS` are served; everyone else is ignored. The bot refuses to start with an empty list.

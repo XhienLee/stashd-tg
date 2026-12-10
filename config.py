@@ -43,9 +43,10 @@ class Config:
     stashd_url: str = "http://localhost:8000"
     stashd_password: str = ""
     public_url: str = ""
-    auto_download: bool = True
-    default_video_quality: str = "1080p"
+    auto_download: bool = False
+    default_video_quality: str = "highest"
     default_audio_quality: str = "mp3"
+    upload_timeout: int = 600
     upload_limit_mb: int = 50   # Telegram cloud Bot API limit
     poll_seconds: float = 3.0
     edit_seconds: float = 3.0
@@ -70,9 +71,10 @@ class Config:
             stashd_url=os.environ.get("STASHD_URL", "http://localhost:8000").rstrip("/"),
             stashd_password=os.environ.get("STASHD_PASSWORD", ""),
             public_url=os.environ.get("STASHD_PUBLIC_URL", "").rstrip("/"),
-            auto_download=os.environ.get("AUTO_DOWNLOAD", "1").strip().lower() not in ("0", "false", "no", "off"),
-            default_video_quality=os.environ.get("DEFAULT_VIDEO_QUALITY", "1080p"),
+            auto_download=os.environ.get("AUTO_DOWNLOAD", "0").strip().lower() not in ("0", "false", "no", "off"),
+            default_video_quality=os.environ.get("DEFAULT_VIDEO_QUALITY", "highest"),
             default_audio_quality=os.environ.get("DEFAULT_AUDIO_QUALITY", "mp3"),
+            upload_timeout=int(os.environ.get("UPLOAD_TIMEOUT", "600")),
             upload_limit_mb=int(os.environ.get("UPLOAD_LIMIT_MB", "50")),
             poll_seconds=float(os.environ.get("POLL_SECONDS", "3")),
             edit_seconds=float(os.environ.get("EDIT_SECONDS", "3")),
