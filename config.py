@@ -52,6 +52,9 @@ class Config:
     edit_seconds: float = 3.0
     cooldown_seconds: float = 2.0 # minimum gap between link submissions per user
     max_wait_seconds: int = 4 * 3600
+    admin_users: frozenset = frozenset()   # may cancel, retry and see everyone's downloads when ALLOWED_USERS=*
+    state_file: str = ""                   # where watched downloads are remembered across restarts ("" = off)
+    max_active_per_user: int = 0           # 0 = no limit; with ALLOWED_USERS=* it defaults to 3
 
     @classmethod
     def from_env(cls, dotenv: Path | None = DOTENV) -> "Config":
@@ -64,6 +67,12 @@ class Config:
             raise SystemExit("BOT_TOKEN is not set: put it in .env or the environment")
         if not users and not open_access:
             raise SystemExit("ALLOWED_USERS is empty: set your Telegram user id in .env (ask @userinfobot), or * to allow everyone")
+        admin_raw = os.environ.get("ADMIN_USERS", "").strip()
+        try:
+            admins = frozenset(int(x) for x in admin_raw.replace(" ", "").split(",") if x)
+        except ValueError:
+            raise SystemExit("ADMIN_USERS must be numeric Telegram ids separated by commas") from None
+        max_active = int(os.environ.get("MAX_ACTIVE_PER_USER", "3" if open_access else "0"))
         return cls(
             bot_token=token,
             allowed_users=users,
@@ -79,4 +88,7 @@ class Config:
             poll_seconds=float(os.environ.get("POLL_SECONDS", "3")),
             edit_seconds=float(os.environ.get("EDIT_SECONDS", "3")),
             cooldown_seconds=float(os.environ.get("COOLDOWN_SECONDS", "2")),
+            admin_users=admins,
+            max_active_per_user=max_active,
+            state_file=os.environ.get("STATE_FILE", str(Path(__file__).with_name("state.json"))),
         )

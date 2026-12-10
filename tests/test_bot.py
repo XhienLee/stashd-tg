@@ -739,3 +739,149 @@ def test_thumbnail_card_is_replaced_by_the_video():
     run(bot.watch_job(make_app(job_handler(["done"])), card, {"id": "j1", "state": "queued", "title": "T"}))
     assert card.media.caption == "🎬 VIDEO\nT"
     assert not card.docs and not getattr(card, "deleted", False)
+
+
+# ------------------------------------------------------------ ownership, groups, temp files
+
+def _open_ctx(handler=None, **kw):
+    return SimpleNamespace(application=SimpleNamespace(bot_data={
+        "cfg": cfg(allowed_users=frozenset(), open_access=True, **kw), "stashd": client(handler or (lambda r: httpx.Response(200, json=[])))}))
+
+
+def test_open_access_jobs_belong_to_whoever_started_them():
+    ctx = _open_ctx(admin_users=frozenset({99}))
+    bot._remember_owner(ctx, 1, "job1")
+    assert bot._may_touch(ctx, 1, "job1")
+    assert not bot._may_touch(ctx, 2, "job1"), "a stranger cancelled someone else's download"
+    assert not bot._may_touch(ctx, 2, "unknown-job"), "jobs with no known owner (after a restart) are off limits"
+    assert bot._may_touch(ctx, 99, "job1"), "admins may touch everything"
+    # with an allowlist the listed users share the queue, as before
+    shared = SimpleNamespace(application=SimpleNamespace(bot_data={"cfg": cfg()}))
+    assert bot._may_touch(shared, 1, "anything")
+
+
+def test_cancel_and_retry_refuse_other_users_in_open_mode():
+    ctx = _open_ctx()
+    bot._remember_owner(ctx, 1, "job1")
+    answers = []
+
+    class Q:
+        data = "c:job1"
+        message = FakeMessage()
+
+        async def answer(self, text=None, show_alert=False):
+            answers.append(text)
+
+    upd = SimpleNamespace(callback_query=Q(), effective_user=SimpleNamespace(id=2), effective_chat=SimpleNamespace(type="private"))
+    run(bot.on_cancel(upd, ctx))
+    Q.data = "r:job1"
+    run(bot.on_retry(upd, ctx))
+    assert answers == ["That download isn't yours.", "That download isn't yours."]
+
+
+def test_queue_shows_only_your_own_jobs_in_open_mode():
+    def handler(req):
+        return httpx.Response(200, json=[{"id": "a", "state": "queued", "title": "Mine"}, {"id": "b", "state": "queued", "title": "Theirs"}])
+
+    ctx = _open_ctx(handler)
+    bot._remember_owner(ctx, 1, "a")
+    bot._remember_owner(ctx, 2, "b")
+    jobs = run(bot._queue_jobs(ctx, 1))
+    assert [j["id"] for j in jobs] == ["a"]
+
+
+def test_per_user_limit_in_open_mode():
+    def handler(req):
+        if req.url.path.endswith("/jobs") and req.method == "GET":
+            return httpx.Response(200, json=[{"id": f"j{i}", "state": "queued", "title": "x"} for i in range(3)])
+        raise AssertionError("a job was created past the limit")
+
+    ctx = _open_ctx(handler, max_active_per_user=3)
+    for i in range(3):
+        bot._remember_owner(ctx, 7, f"j{i}")
+    m = FakeMessage()
+    m.chat_id = 7
+    assert run(bot._start_job(ctx, m, "https://youtu.be/x", "video", "720p")) is False
+    assert "already have 3" in m.edits[-1]
+
+
+def test_groups_are_ignored():
+    ctx = SimpleNamespace(application=SimpleNamespace(bot_data={"cfg": cfg()}))
+    private = SimpleNamespace(effective_user=SimpleNamespace(id=1), effective_chat=SimpleNamespace(type="private"))
+    group = SimpleNamespace(effective_user=SimpleNamespace(id=1), effective_chat=SimpleNamespace(type="supergroup"))
+    assert bot._allowed(private, ctx) is True
+    assert bot._allowed(group, ctx) is False
+
+
+def test_fetch_file_removes_its_temp_folder_on_error(tmp_path):
+    def handler(req):
+        return httpx.Response(404)
+
+    with pytest.raises(StashdError):
+        run(client(handler).fetch_file("j1", str(tmp_path)))
+    assert list(tmp_path.iterdir()) == [], "a failed download left its temp folder behind"
+
+
+# ------------------------------------------------------------ restart recovery
+
+def test_watched_jobs_are_saved_and_resumed_after_a_restart(tmp_path):
+    state = tmp_path / "state.json"
+    edits = []
+
+    class StubBot:
+        async def edit_message_text(self, text, chat_id=None, message_id=None, **kw):
+            edits.append((chat_id, message_id, text))
+
+    def handler(req):
+        return httpx.Response(200, json={"id": "j1", "state": "failed", "title": "T", "error": {"title": "Gone", "message": "x"}})
+
+    async def go():
+        app = SimpleNamespace(bot=StubBot(), bot_data={"cfg": cfg(state_file=str(state), poll_seconds=0.01), "stashd": client(handler)})
+        m = FakeMessage()
+        m.chat_id, m.message_id = 5, 77
+        app.bot_data["owners"] = {"j1": {5}}
+        started = []
+        orig = bot.watch_job
+
+        async def never(app_, message, job):  # first run: the bot "stops" before the job finishes
+            started.append(job["id"])
+            await asyncio.sleep(3600)
+        bot.watch_job = never
+        try:
+            bot.start_watch(app, m, {"id": "j1", "state": "downloading"})
+            await asyncio.sleep(0.05)
+            for t in list(app.bot_data["tasks"]):
+                t.cancel()  # what shutdown does
+            await asyncio.sleep(0.05)
+        finally:
+            bot.watch_job = orig
+        saved = json.loads(state.read_text())
+        assert saved["j1"] == {"chat_id": 5, "message_id": 77, "photo": False, "owners": [5]}, saved
+
+        # second run: a new app object resumes it, edits the very same Telegram message, and forgets it when finished
+        app2 = SimpleNamespace(bot=StubBot(), bot_data={"cfg": cfg(state_file=str(state), poll_seconds=0.01), "stashd": client(handler)})
+        await bot.resume_watches(app2)
+        for t in list(app2.bot_data["tasks"]):
+            await t
+        await asyncio.sleep(0.05)
+        assert edits and edits[-1][0] == 5 and edits[-1][1] == 77, edits
+        assert json.loads(state.read_text()) == {}, "a finished download stayed in the saved state"
+        assert app2.bot_data["owners"]["j1"] == {5}
+
+    import json
+    run(go())
+
+
+def test_resume_skips_jobs_stashd_no_longer_knows(tmp_path):
+    state = tmp_path / "state.json"
+    state.write_text('{"gone": {"chat_id": 1, "message_id": 2, "photo": false, "owners": []}, "bad": {"x": 1}}')
+
+    def handler(req):
+        return httpx.Response(404, json={"error": {"title": "Not found", "message": "", "code": "not_found"}})
+
+    async def go():
+        app = SimpleNamespace(bot=None, bot_data={"cfg": cfg(state_file=str(state)), "stashd": client(handler)})
+        await bot.resume_watches(app)
+        assert not app.bot_data.get("tasks")
+
+    run(go())

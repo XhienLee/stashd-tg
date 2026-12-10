@@ -1,6 +1,7 @@
 """Thin async client for the Stashd HTTP API (/api/v1). The bot never downloads anything itself."""
 from __future__ import annotations
 
+import shutil
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -110,5 +111,9 @@ class Stashd:
                     async for chunk in r.aiter_bytes(1 << 20):
                         f.write(chunk)
         except httpx.HTTPError as e:
+            shutil.rmtree(d, ignore_errors=True)
             raise StashdError("Cannot reach Stashd", str(e)) from e
+        except BaseException:  # a refused file, a full disk or a cancelled task must not leave the folder behind
+            shutil.rmtree(d, ignore_errors=True)
+            raise
         return out

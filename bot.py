@@ -5,14 +5,19 @@ It only makes outbound connections, so it works from localhost with no open port
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+import os
 import re
 import secrets
 import shutil
 import time
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, InputMediaAudio, InputMediaPhoto, InputMediaVideo, MenuButtonCommands, Update
+from telegram import (Chat, InlineKeyboardButton, InlineKeyboardMarkup, InputMediaAudio, InputMediaPhoto, InputMediaVideo,
+                      MenuButtonCommands, Message, PhotoSize, Update)
 from telegram.error import BadRequest, TelegramError, TimedOut
 from telegram.ext import (Application, ApplicationBuilder, CallbackQueryHandler, CommandHandler,
                           ContextTypes, MessageHandler, TypeHandler, filters)
@@ -184,7 +189,28 @@ def _allowed(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> bool:
     ok = bool(user and (cfg.open_access or user.id in cfg.allowed_users))
     if not ok:
         log.warning("ignored update from unauthorised user %s", user.id if user else None)
-    return ok
+        return False
+    chat = getattr(update, "effective_chat", None)
+    if chat is not None and getattr(chat, "type", "private") != "private":
+        return False  # in a group the file and the queue would be shown to everyone in it
+    return True
+
+
+def _may_touch(ctx: ContextTypes.DEFAULT_TYPE, uid: Any, jid: str) -> bool:
+    """With an allowlist the listed users share one queue. With ALLOWED_USERS=* a download belongs to whoever
+    started it, so strangers cannot cancel or retry each other's jobs (admins can)."""
+    cfg = _cfg(ctx)
+    if not cfg.open_access or uid in cfg.admin_users:
+        return True
+    return uid in ctx.application.bot_data.get("owners", {}).get(jid, ())
+
+
+def _remember_owner(ctx: ContextTypes.DEFAULT_TYPE, uid: Any, jid: str) -> None:
+    owners: dict = ctx.application.bot_data.setdefault("owners", {})
+    if len(owners) > 2000:  # bounded: forget the oldest
+        for k in list(owners)[:500]:
+            del owners[k]
+    owners.setdefault(jid, set()).add(uid)
 
 
 def _who(message: Any) -> Any:
@@ -349,12 +375,19 @@ async def on_choice(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def _start_job(ctx: ContextTypes.DEFAULT_TYPE, message: Any, url: str, kind: str, quality: str) -> bool:
+    uid, cap = _who(message), _cfg(ctx).max_active_per_user
+    if cap and uid not in _cfg(ctx).admin_users:
+        mine = await _queue_jobs(ctx, uid, limit=cap + 1, own_only=True)
+        if not isinstance(mine, str) and len(mine) >= cap:
+            await _edit(message, f"⏳ You already have {cap} downloads in progress. Wait for one to finish.")
+            return False
     try:
         job = await _stashd(ctx).create_job(url, kind, quality)
     except StashdError as e:
         log.warning("user %s | job rejected: %s | %s %s | %s", _who(message), e, kind, quality, url)
         await _edit(message, f"❌ {e}")
         return False
+    _remember_owner(ctx, uid, job["id"])
     log.info("user %s | job queued %s: %s %s | %s", _who(message), job["id"][:8], kind, quality, url)
     await _edit(message, fmt_job(job), job_keyboard(job["id"], job["state"]))
     start_watch(ctx.application, message, job)
@@ -380,6 +413,9 @@ async def on_cancel(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         await q.answer()
         return
     jid = q.data.split(":", 1)[1]
+    if not _may_touch(ctx, update.effective_user.id, jid):
+        await q.answer("That download isn't yours.", show_alert=True)
+        return
     try:
         ok = await _stashd(ctx).cancel(jid)
     except StashdError as e:
@@ -394,6 +430,9 @@ async def on_retry(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         await q.answer()
         return
     jid = q.data.split(":", 1)[1]
+    if not _may_touch(ctx, update.effective_user.id, jid):
+        await q.answer("That download isn't yours.", show_alert=True)
+        return
     try:
         job = await _stashd(ctx).retry(jid)
     except StashdError as e:
@@ -404,15 +443,21 @@ async def on_retry(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     start_watch(ctx.application, q.message, job)
 
 
-async def _queue_jobs(ctx: ContextTypes.DEFAULT_TYPE) -> list[dict] | str:
+async def _queue_jobs(ctx: ContextTypes.DEFAULT_TYPE, uid: Any = None, limit: int = 10, own_only: bool = False) -> list[dict] | str:
+    """Unfinished jobs. With uid given, only those that user may see (with ALLOWED_USERS=* that means their own,
+    admins see all); own_only counts strictly the jobs this user started. uid=None means everyone's."""
     try:
-        return [j for j in await _stashd(ctx).jobs() if j.get("state") not in TERMINAL][:10]
+        jobs = [j for j in await _stashd(ctx).jobs() if j.get("state") not in TERMINAL]
     except StashdError as e:
         return f"❌ {e}"
+    if uid is not None:
+        owners = ctx.application.bot_data.get("owners", {})
+        jobs = [j for j in jobs if (uid in owners.get(j["id"], ()) if own_only else _may_touch(ctx, uid, j["id"]))]
+    return jobs[:limit]
 
 
-async def _queue_text(ctx: ContextTypes.DEFAULT_TYPE) -> str:
-    jobs = await _queue_jobs(ctx)
+async def _queue_text(ctx: ContextTypes.DEFAULT_TYPE, uid: Any = None) -> str:
+    jobs = await _queue_jobs(ctx, uid)
     if isinstance(jobs, str):
         return jobs
     return "\n\n".join(fmt_job(j) for j in jobs) or "Nothing is downloading."
@@ -420,7 +465,7 @@ async def _queue_text(ctx: ContextTypes.DEFAULT_TYPE) -> str:
 
 async def _reply_queue(message: Any, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     """The queue with each video's thumbnail; jobs without one are listed as text."""
-    jobs = await _queue_jobs(ctx)
+    jobs = await _queue_jobs(ctx, _who(message))
     if isinstance(jobs, str) or not jobs:
         await message.reply_text(jobs or "Nothing is downloading.")
         return
@@ -473,11 +518,84 @@ async def on_menu(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
         await q.message.reply_text(await _status_text(ctx))
 
 
+# ---- watched downloads survive a restart: which Telegram message shows which job, saved to a small JSON file ----
+
+def _state_path(app: Application) -> Path | None:
+    f = app.bot_data["cfg"].state_file
+    return Path(f) if f else None
+
+
+def _load_state(app: Application) -> dict:
+    p = _state_path(app)
+    if not p:
+        return {}
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_state(app: Application) -> None:
+    p = _state_path(app)
+    if not p:
+        return
+    tmp = p.with_name(p.name + ".tmp")
+    try:
+        tmp.write_text(json.dumps(app.bot_data.get("watched", {})), encoding="utf-8")
+        os.replace(tmp, p)  # atomic: a crash mid-write cannot leave a half-written file
+    except OSError as e:
+        log.warning("could not save state: %s", e)
+
+
+def _rebuild_message(app: Application, entry: dict) -> Message:
+    """A Message object that can edit, reply to and delete the same Telegram message after a restart."""
+    msg = Message(message_id=entry["message_id"], date=datetime.now(timezone.utc), chat=Chat(id=entry["chat_id"], type="private"),
+                  photo=(PhotoSize("restored", "restored", 1, 1),) if entry.get("photo") else None)
+    msg.set_bot(app.bot)
+    return msg
+
+
 def start_watch(app: Application, message: Any, job: dict) -> None:
+    jid = job["id"]
+    chat_id, mid = getattr(message, "chat_id", None), getattr(message, "message_id", None)
+    if isinstance(chat_id, int) and isinstance(mid, int):
+        app.bot_data.setdefault("watched", {})[jid] = {
+            "chat_id": chat_id, "message_id": mid, "photo": bool(getattr(message, "photo", None)),
+            "owners": sorted(app.bot_data.get("owners", {}).get(jid, ()))}
+        _save_state(app)
     task = asyncio.create_task(watch_job(app, message, job))
     tasks: set = app.bot_data.setdefault("tasks", set())
     tasks.add(task)
-    task.add_done_callback(tasks.discard)
+
+    def finished(t: asyncio.Task) -> None:
+        tasks.discard(t)
+        if not t.cancelled() and app.bot_data.get("watched", {}).pop(jid, None) is not None:  # shutdown cancels: keep it for the next start
+            _save_state(app)
+
+    task.add_done_callback(finished)
+
+
+async def resume_watches(app: Application) -> None:
+    """On start, pick up every download that was still being watched when the bot stopped."""
+    if "stashd" not in getattr(app, "bot_data", {}):
+        return
+    st: Stashd = app.bot_data["stashd"]
+    for jid, entry in _load_state(app).items():
+        try:
+            job = await st.job(jid)
+        except StashdError as e:
+            if e.code != "unauthorized" and "Cannot reach" not in e.title:  # gone from Stashd: nothing to deliver
+                log.info("job %s is no longer in Stashd; not resuming it", jid[:8])
+                continue
+            job = {"id": jid, "state": "queued"}  # Stashd unreachable right now: the watcher keeps trying
+        try:
+            if entry.get("owners"):
+                app.bot_data.setdefault("owners", {}).setdefault(jid, set()).update(entry["owners"])
+            start_watch(app, _rebuild_message(app, entry), job)
+            log.info("resumed watching job %s for chat %s", jid[:8], entry["chat_id"])
+        except (KeyError, TypeError, ValueError):
+            log.warning("ignored a bad saved entry for job %s", jid[:8])
 
 
 async def _edit(message: Any, text: str, markup: InlineKeyboardMarkup | None = None) -> None:
@@ -664,6 +782,7 @@ async def post_init(app: Application) -> None:
             "Video: just paste the link\nAudio: /audio <link>\nPick a format: /formats <link>")
     except TelegramError as e:
         log.warning("could not set bot profile/menu: %s", e)
+    await resume_watches(app)
     await app.bot.set_my_commands([("video", "Download video: /video <link> [--quality 720p]"),
                                    ("audio", "Download audio: /audio <link> [mp3|m4a]"),
                                    ("formats", "Pick a format: /formats <link>"),
@@ -704,7 +823,7 @@ def main() -> None:
         log.warning("ALLOWED_USERS=* : ANYONE who finds this bot can queue downloads on your Stashd server")
     # python-telegram-bot 21 calls asyncio.get_event_loop(); Python 3.14 no longer creates a loop for it.
     asyncio.set_event_loop(asyncio.new_event_loop())
-    build_app(cfg).run_polling(allowed_updates=["message", "callback_query"], drop_pending_updates=True)
+    build_app(cfg).run_polling(allowed_updates=["message", "callback_query"], drop_pending_updates=False)
 
 
 if __name__ == "__main__":

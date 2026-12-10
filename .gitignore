@@ -2,3 +2,5 @@
 .env.bot
 __pycache__/
 .pytest_cache/
+state.json
+state.json.tmp
