@@ -369,3 +369,23 @@ def test_star_allows_everyone_and_bad_values_fail_cleanly(monkeypatch):
     with pytest.raises(SystemExit) as ei:
         Config.from_env(dotenv=None)
     assert "numeric" in str(ei.value)
+
+
+def test_main_sets_an_event_loop_before_polling(monkeypatch):
+    import threading
+
+    seen = {}
+
+    class FakeApp:
+        def run_polling(self, **kw):
+            try:
+                seen["loop"] = asyncio.get_event_loop()
+            except RuntimeError as e:
+                seen["error"] = str(e)
+
+    monkeypatch.setattr(bot.Config, "from_env", classmethod(lambda cls, dotenv=None: cfg()))
+    monkeypatch.setattr(bot, "build_app", lambda c: FakeApp())
+    t = threading.Thread(target=bot.main)
+    t.start()
+    t.join()
+    assert "error" not in seen and "loop" in seen

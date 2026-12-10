@@ -465,6 +465,8 @@ def main() -> None:
     cfg = Config.from_env()
     if cfg.open_access:
         log.warning("ALLOWED_USERS=* : ANYONE who finds this bot can queue downloads on your Stashd server")
+    # python-telegram-bot 21 calls asyncio.get_event_loop(); Python 3.14 no longer creates a loop for it.
+    asyncio.set_event_loop(asyncio.new_event_loop())
     build_app(cfg).run_polling(allowed_updates=["message", "callback_query"], drop_pending_updates=True)
 
 
