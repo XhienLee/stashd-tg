@@ -1,0 +1,8 @@
+# Add this service next to `stashd` in Stashd's docker-compose.yml
+  bot:
+    build: ./stashd-tg
+    env_file: ./stashd-tg/.env
+    environment:
+      STASHD_URL: http://stashd:8000
+    depends_on: [stashd]
+    restart: unless-stopped
