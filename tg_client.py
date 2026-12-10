@@ -91,6 +91,13 @@ class Stashd:
     async def system(self) -> dict:
         return (await self._req("GET", "/system")).json()
 
+    async def thumb(self, jid: str) -> bytes | None:
+        try:
+            r = await self._http.get(f"/jobs/{jid}/thumb")
+        except httpx.HTTPError:
+            return None
+        return r.content if r.status_code == 200 and r.content else None
+
     async def fetch_file(self, jid: str, dest_dir: str | None = None) -> Path:
         """Stream the file to disk, not memory. The caller deletes the directory."""
         d = Path(tempfile.mkdtemp(prefix="stashd-tg-", dir=dest_dir))

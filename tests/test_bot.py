@@ -126,8 +126,16 @@ class FakeMessage:
         self.kw = kw
         self.docs.append((filename, f.read()))
 
+    async def reply_video(self, f, filename=None, **kw):
+        self.kw = kw
+        self.docs.append((filename, f.read()))
+
     async def reply_audio(self, f, filename=None, **kw):
+        self.kw = kw
         self.audios.append((filename, f.read()))
+
+    async def delete(self):
+        self.deleted = True
 
 
 def make_app(handler, **cfgkw):
@@ -433,7 +441,7 @@ def test_upload_uses_long_timeouts_and_timeout_falls_back_to_a_link():
     assert msg.kw["write_timeout"] == 321 and msg.kw["read_timeout"] == 321
 
     class Slow(FakeMessage):
-        async def reply_document(self, f, filename=None, **kw):
+        async def reply_video(self, f, filename=None, **kw):
             raise TimedOut("Timed out")
 
     slow = Slow()
@@ -661,7 +669,8 @@ def test_upload_shows_progress_status_then_sent():
     msg = FakeMessage()
     run(bot.watch_job(app, msg, {"id": "j1", "state": "queued", "title": "T"}))
     assert any(e.startswith("📤 Uploading VIDEO to Telegram") for e in msg.edits)
-    assert msg.edits[-1] == "🎬 VIDEO\nT"
+    assert msg.kw["caption"] == "🎬 VIDEO\nT"
+    assert msg.deleted
 
 
 def test_link_that_is_too_big_leaves_the_done_status():
@@ -688,9 +697,29 @@ def test_failed_upload_does_not_claim_a_video_was_sent():
     from telegram.error import TimedOut
 
     class Slow(FakeMessage):
-        async def reply_document(self, f, filename=None, **kw):
+        async def reply_video(self, f, filename=None, **kw):
             raise TimedOut("Timed out")
 
     slow = Slow()
     run(bot.watch_job(make_app(job_handler(["done"])), slow, {"id": "j1", "state": "queued", "title": "T"}))
     assert slow.edits[-1].startswith("⚠️ VIDEO downloaded but not sent")
+
+
+def test_queue_shows_thumbnails_and_lists_jobs_without_one_as_text():
+    def handler(req):
+        if req.url.path.endswith("/jobs"):
+            return httpx.Response(200, json=[
+                {"id": "a", "state": "downloading", "title": "A", "thumb": True},
+                {"id": "b", "state": "queued", "title": "B", "thumb": True},
+                {"id": "c", "state": "queued", "title": "C", "thumb": False}])
+        return httpx.Response(200, content=b"img")
+
+    class M(FakeMessage):
+        async def reply_media_group(self, media, **kw):
+            self.group = media
+
+    m = M()
+    ctx = SimpleNamespace(application=SimpleNamespace(bot_data={"cfg": cfg(), "stashd": client(handler)}))
+    run(bot._reply_queue(m, ctx))
+    assert len(m.group) == 2 and "A" in m.group[0].caption
+    assert len(m.replies) == 1 and "C" in m.replies[0]

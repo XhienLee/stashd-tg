@@ -12,7 +12,7 @@ import shutil
 import time
 from typing import Any
 
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, MenuButtonCommands, Update
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, InputMediaPhoto, MenuButtonCommands, Update
 from telegram.error import BadRequest, TelegramError, TimedOut
 from telegram.ext import (Application, ApplicationBuilder, CallbackQueryHandler, CommandHandler,
                           ContextTypes, MessageHandler, TypeHandler, filters)
@@ -404,14 +404,41 @@ async def on_retry(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     start_watch(ctx.application, q.message, job)
 
 
-async def _queue_text(ctx: ContextTypes.DEFAULT_TYPE) -> str:
+async def _queue_jobs(ctx: ContextTypes.DEFAULT_TYPE) -> list[dict] | str:
     try:
-        jobs = [j for j in await _stashd(ctx).jobs() if j.get("state") not in TERMINAL]
+        return [j for j in await _stashd(ctx).jobs() if j.get("state") not in TERMINAL][:10]
     except StashdError as e:
         return f"❌ {e}"
-    if not jobs:
-        return "Nothing is downloading."
-    return "\n\n".join(fmt_job(j) for j in jobs[:10])
+
+
+async def _queue_text(ctx: ContextTypes.DEFAULT_TYPE) -> str:
+    jobs = await _queue_jobs(ctx)
+    if isinstance(jobs, str):
+        return jobs
+    return "\n\n".join(fmt_job(j) for j in jobs) or "Nothing is downloading."
+
+
+async def _reply_queue(message: Any, ctx: ContextTypes.DEFAULT_TYPE) -> None:
+    """The queue with each video's thumbnail; jobs without one are listed as text."""
+    jobs = await _queue_jobs(ctx)
+    if isinstance(jobs, str) or not jobs:
+        await message.reply_text(jobs or "Nothing is downloading.")
+        return
+    st = _stashd(ctx)
+    photos, plain = [], []
+    for j in jobs:
+        img = await st.thumb(j["id"]) if j.get("thumb") else None
+        (photos if img else plain).append((j, img))
+    try:
+        if len(photos) == 1:
+            await message.reply_photo(photo=photos[0][1], caption=fmt_job(photos[0][0])[:1000])
+        elif photos:
+            await message.reply_media_group([InputMediaPhoto(img, caption=fmt_job(j)[:1000]) for j, img in photos])
+    except TelegramError as e:
+        log.info("queue thumbnails not sent (%s); using text", e)
+        plain = photos + plain
+    if plain:
+        await message.reply_text("\n\n".join(fmt_job(j) for j, _ in plain))
 
 
 async def _status_text(ctx: ContextTypes.DEFAULT_TYPE) -> str:
@@ -427,7 +454,7 @@ async def _status_text(ctx: ContextTypes.DEFAULT_TYPE) -> str:
 
 async def cmd_queue(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     if _allowed(update, ctx):
-        await update.message.reply_text(await _queue_text(ctx))
+        await _reply_queue(update.message, ctx)
 
 
 async def cmd_status(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
@@ -440,8 +467,10 @@ async def on_menu(update: Update, ctx: ContextTypes.DEFAULT_TYPE) -> None:
     await q.answer()
     if not _allowed(update, ctx):
         return
-    text = await (_queue_text(ctx) if q.data == "m:queue" else _status_text(ctx))
-    await q.message.reply_text(text)
+    if q.data == "m:queue":
+        await _reply_queue(q.message, ctx)
+    else:
+        await q.message.reply_text(await _status_text(ctx))
 
 
 def start_watch(app: Application, message: Any, job: dict) -> None:
@@ -521,6 +550,7 @@ async def deliver(app: Application, message: Any, job: dict) -> None:
     header = kind_header(job)
     label = header.split()[1]
     final = f"⚠️ {label} downloaded but not sent\n{title}"
+    result = "failed"
     await _safe_edit(message, f"📤 Uploading {label} to Telegram…\n{title}", None)
     action = asyncio.create_task(_keep_action(message, "upload_voice" if job.get("kind") == "audio" else "upload_video"))
     try:
@@ -528,7 +558,18 @@ async def deliver(app: Application, message: Any, job: dict) -> None:
         final = {"sent": f"{header}\n{title}", "link": f"🔗 {label} ready, link below\n{title}"}.get(result, final)
     finally:
         action.cancel()
-        await _safe_edit(message, final, None)
+    if result == "sent" and await _try_delete(message):
+        return
+    await _safe_edit(message, final, None)
+
+
+async def _try_delete(message: Any) -> bool:
+    """The file arrives with its own VIDEO/AUDIO caption, so the status message is removed."""
+    try:
+        await message.delete()
+        return True
+    except (TelegramError, AttributeError):
+        return False
 
 
 async def _deliver(app: Application, message: Any, job: dict) -> str:
@@ -557,15 +598,20 @@ async def _deliver(app: Application, message: Any, job: dict) -> str:
             return "link"
         file_size = path.stat().st_size
         t1 = time.monotonic()
+        caption = f"{kind_header(job)}\n{job.get('title') or name}"[:1000]
+        opts = {**upload_timeouts(cfg), "caption": caption}
+        origin = getattr(getattr(message, "reply_to_message", None), "message_id", None)
+        if origin:
+            opts["reply_to_message_id"] = origin
         with path.open("rb") as f:
             try:
                 if job.get("kind") == "audio":
-                    await message.reply_audio(f, filename=name, title=job.get("title"), **upload_timeouts(cfg))
+                    await message.reply_audio(f, filename=name, title=job.get("title"), **opts)
                 else:
-                    await message.reply_document(f, filename=name, **upload_timeouts(cfg))
+                    await message.reply_video(f, filename=name, supports_streaming=True, **opts)
             except BadRequest:
                 f.seek(0)
-                await message.reply_document(f, filename=name, **upload_timeouts(cfg))
+                await message.reply_document(f, filename=name, **opts)
         up_s = time.monotonic() - t1
         log.info("user %s | job %s uploaded to Telegram: %s (%s) | fetched from Stashd in %.1fs, uploaded in %.1fs (%.1f Mbit/s)",
                  who, jid, name, fmt_size(file_size), fetch_s, up_s, file_size * 8 / 1e6 / max(up_s, 0.001))
